@@ -174,6 +174,10 @@ pub struct Llm {
     /// every parameter; switched off for good after the first "no endpoints"
     /// answer for this model. Shared by clones.
     require_parameters: Arc<std::sync::atomic::AtomicBool>,
+    /// Ask OpenRouter to route only to zero-data-retention endpoints. Never
+    /// dropped on retry: no ZDR backend for the model is an error, not a reason
+    /// to send the prompt to one that keeps it.
+    zdr: bool,
 }
 
 #[derive(Deserialize)]
@@ -348,7 +352,15 @@ impl Llm {
             counters: Arc::new(Counters::default()),
             thinking_control: resolved_control,
             require_parameters: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            zdr: false,
         })
+    }
+
+    /// Route OpenRouter calls to zero-data-retention endpoints only. Ignored
+    /// for other endpoints, which have no such routing option.
+    pub fn with_zdr(mut self, on: bool) -> Self {
+        self.zdr = on && is_openrouter(&self.endpoint);
+        self
     }
 
     /// Run a call and return the text content.
@@ -372,6 +384,9 @@ impl Llm {
         // comparison in the hot path.
         let mut effective_thinking = ask.thinking;
         apply_thinking_to_body(self.thinking_control, effective_thinking, &mut body);
+        if self.zdr {
+            body["provider"] = json!({"zdr": true});
+        }
 
         if let Some(schema) = &ask.schema {
             body["response_format"] = json!({
@@ -389,7 +404,7 @@ impl Llm {
                     .require_parameters
                     .load(std::sync::atomic::Ordering::Relaxed)
             {
-                body["provider"] = json!({"require_parameters": true});
+                body["provider"]["require_parameters"] = json!(true);
             }
         }
 
@@ -441,14 +456,12 @@ impl Llm {
                         last_err = Some(e);
                         continue;
                     }
-                    if body.get("provider").is_some() && is_no_endpoint(&e) {
+                    if body["provider"].get("require_parameters").is_some() && is_no_endpoint(&e) {
                         tracing::info!(
                             model = %self.model,
                             "no backend supports every parameter; retrying without the requirement"
                         );
-                        if let Some(obj) = body.as_object_mut() {
-                            obj.remove("provider");
-                        }
+                        drop_require_parameters(&mut body);
                         // Once per client: every later call would pay the
                         // same 404 first (measured 2026-10-02: 8 of 14
                         // candidate models have no backend accepting both
@@ -457,6 +470,13 @@ impl Llm {
                             .store(false, std::sync::atomic::Ordering::Relaxed);
                         last_err = Some(e);
                         continue;
+                    }
+                    if self.zdr && is_no_endpoint(&e) {
+                        return Err(e.context(format!(
+                            "no zero-data-retention endpoint serves {} on OpenRouter; \
+                             pick another model or set WEBSCOUT_LLM_ZDR=false",
+                            self.model
+                        )));
                     }
                     tracing::debug!(attempt, error = %e, "generative call failed, retrying");
                     last_err = Some(e);
@@ -873,6 +893,23 @@ fn is_starved(e: &anyhow::Error) -> bool {
 /// True when the endpoint host is OpenRouter. Used to decide whether it is
 /// safe to send the `reasoning` extension — a random OpenAI-compatible
 /// endpoint that has never seen the field is within its rights to 400.
+/// Remove `provider.require_parameters`, keeping any other routing option
+/// (notably `zdr`), and the `provider` object itself once it is empty.
+fn drop_require_parameters(body: &mut Value) {
+    let empty = match body.get_mut("provider").and_then(Value::as_object_mut) {
+        Some(p) => {
+            p.remove("require_parameters");
+            p.is_empty()
+        }
+        None => false,
+    };
+    if empty {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("provider");
+        }
+    }
+}
+
 pub(crate) fn is_openrouter(endpoint: &str) -> bool {
     endpoint.contains("openrouter.ai")
 }
@@ -1022,6 +1059,34 @@ pub fn truncate(s: &str, n: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_require_parameters_keeps_zdr() {
+        let mut b = json!({"provider": {"zdr": true, "require_parameters": true}});
+        drop_require_parameters(&mut b);
+        assert_eq!(b["provider"], json!({"zdr": true}));
+        let mut b = json!({"provider": {"require_parameters": true}});
+        drop_require_parameters(&mut b);
+        assert!(b.get("provider").is_none());
+    }
+
+    #[test]
+    fn zdr_applies_to_openrouter_only() {
+        let mk = |ep: &str| {
+            Llm::new(
+                ep.into(),
+                "k".into(),
+                "m".into(),
+                0,
+                std::time::Duration::from_secs(1),
+                ThinkingControl::Off,
+            )
+            .unwrap()
+            .with_zdr(true)
+        };
+        assert!(mk("https://openrouter.ai/api/v1/chat/completions").zdr);
+        assert!(!mk("https://api.openai.com/v1/chat/completions").zdr);
+    }
 
     /// Only `data:` lines carry payload; OpenRouter's `: OPENROUTER
     /// PROCESSING` keep-alives and blank separators must be skipped.

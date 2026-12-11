@@ -3,7 +3,7 @@ services:
   # ── API service ─────────────────────────────────────────────────────────────
   # Reads all credentials from .env (see .env.example).
   # NOT published on the host — only the ui service is reachable externally.
-  # Without obscura the only available search lane is Jina.  To supply a host
+  # Without obscura the api cannot fetch pages.  To supply a host
   # obscura, uncomment the volumes and environment overrides below.
   api:
     build:
@@ -49,6 +49,6 @@ services:
 
 volumes:
   # The search cache survives container restarts.  webscout stores 6-hour
-  # cached DuckDuckGo and Jina results here to avoid hammering search engines
+  # cached DuckDuckGo and Serper results here to avoid hammering search engines
   # on repeated or similar queries.
   search_cache:

@@ -36,7 +36,7 @@ use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::browser::{Backend, Fetcher, Jina, Obscura, SearchLane};
+use crate::browser::{Backend, Fetcher, Obscura, SearchLane, Serper};
 use crate::config::{Credentials, SearchEngines, Tunables, default_fetch_concurrency};
 use crate::llm::{Llm, LlmUsage, ThinkingControl};
 use crate::output::{self, Format};
@@ -447,7 +447,7 @@ fn string_opt(name: &'static str, label: &'static str, help: &'static str) -> Op
 pub const FORMATS: [&str; 4] = ["markdown", "json", "csv", "jsonl"];
 
 const PRESETS: [&str; 3] = ["quick", "standard", "thorough"];
-const ENGINES: [&str; 3] = ["auto", "ddg", "jina"];
+const ENGINES: [&str; 3] = ["auto", "ddg", "serper"];
 const THINKING: [&str; 5] = ["auto", "openrouter", "vllm", "effort", "off"];
 
 /// The whole settable surface, generated from the defaults the code actually uses.
@@ -1014,56 +1014,36 @@ impl RunOptions {
 pub fn select_lanes(
     engines: SearchEngines,
     obscura: Option<&Obscura>,
-    jina: Option<&Jina>,
+    serper: Option<&Serper>,
     deadline: Duration,
 ) -> Result<Vec<SearchLane>> {
     let mut lanes: Vec<SearchLane> = Vec::new();
     match engines {
-        SearchEngines::Auto => {
-            if let Some(o) = obscura {
-                lanes.push(SearchLane::ddg(o.clone(), deadline));
-            }
-            if let Some(j) = jina {
-                lanes.push(SearchLane::jina(j.clone(), deadline));
-            }
-        }
+        // Serper alone when keyed: DuckDuckGo serves bot checks to our IPs, and a
+        // batch waits for its slowest lane, so the DDG lane cost every search its
+        // full deadline for no hits (20 of a 24 s answer run, 2026-12-11).
+        SearchEngines::Auto => match (serper, obscura) {
+            (Some(s), _) => lanes.push(SearchLane::serper(s.clone(), deadline)),
+            (None, Some(o)) => lanes.push(SearchLane::ddg(o.clone(), deadline)),
+            (None, None) => {}
+        },
         SearchEngines::Ddg => match obscura {
             Some(o) => lanes.push(SearchLane::ddg(o.clone(), deadline)),
             None => {
                 anyhow::bail!("search engine \"ddg\" needs obscura; it is not available here")
             }
         },
-        SearchEngines::Jina => match jina {
-            Some(j) => lanes.push(SearchLane::jina(j.clone(), deadline)),
-            None => {
-                anyhow::bail!("search engine \"jina\" needs a Jina key; none is configured here")
-            }
+        SearchEngines::Serper => match serper {
+            Some(s) => lanes.push(SearchLane::serper(s.clone(), deadline)),
+            None => anyhow::bail!(
+                "search engine \"serper\" needs a Serper key (SERPER_API_KEY); none is configured here"
+            ),
         },
     }
     if lanes.is_empty() {
-        anyhow::bail!("no search engine is available; install obscura or supply a Jina key");
+        anyhow::bail!("no search engine is available; install obscura or set SERPER_API_KEY");
     }
     Ok(lanes)
-}
-
-/// Which backend fetches pages, and the Jina reader to fall back on.
-///
-/// Obscura (plain HTTP first, its browser where a page needs one) is the
-/// primary whenever it is installed; a Jina key adds Jina's hosted reader as
-/// the fallback for pages obscura returns empty or fails on — bot walls,
-/// pages its browser cannot render. Jina alone fetches only when obscura is
-/// missing. A key used to replace obscura outright, which is why production
-/// ran without one: Jina-only fetching skipped the HTTP fast path, the PDF
-/// parser and the browser (decided 2026-10-02).
-pub fn select_backend(
-    obscura: Option<&Obscura>,
-    jina: Option<&Jina>,
-) -> Result<(Backend, Option<Jina>)> {
-    match (obscura, jina) {
-        (Some(o), j) => Ok((Backend::Obscura(o.clone()), j.cloned())),
-        (None, Some(j)) => Ok((Backend::Jina(j.clone()), None)),
-        (None, None) => anyhow::bail!("no fetch backend is available"),
-    }
 }
 
 // ---------------------------------------------------------------- run store --
@@ -1187,7 +1167,6 @@ fn content_type_for(format: &str) -> &'static str {
 pub struct AppState {
     pub creds: Credentials,
     pub obscura: Option<Obscura>,
-    pub jina: Option<Jina>,
     /// The engine pin the process was started with. A request that says `auto`
     /// inherits this; a request that names an engine overrides it.
     pub engines: SearchEngines,
@@ -1221,7 +1200,6 @@ impl AppState {
     pub fn new(
         creds: Credentials,
         obscura: Option<Obscura>,
-        jina: Option<Jina>,
         engines: SearchEngines,
         thinking_control: ThinkingControl,
         planner_thinking_control: ThinkingControl,
@@ -1230,7 +1208,6 @@ impl AppState {
         Self {
             creds,
             obscura,
-            jina,
             engines,
             thinking_control,
             planner_thinking_control,
@@ -1324,16 +1301,8 @@ impl AppState {
             .unwrap_or(self.fetch_concurrency)
             .max(1);
 
-        // Concurrency is a per-request knob, and both fetchers bake it in at
-        // construction, so the handles are rebuilt rather than shared.
-        let jina = match (&self.jina, &self.creds.jina_key) {
-            (Some(_), Some(key)) => Some(Jina::new(
-                key.clone(),
-                fetch_concurrency,
-                tune.page_timeout,
-            )?),
-            _ => None,
-        };
+        // Concurrency is a per-request knob, and the fetcher bakes it in at
+        // construction, so the handle is rebuilt rather than shared.
         let obscura = self.obscura.as_ref().map(|o| {
             let mut o = o.clone();
             o.concurrency = fetch_concurrency;
@@ -1341,6 +1310,10 @@ impl AppState {
             o
         });
 
+        let serper = match &self.creds.serper_key {
+            Some(key) => Some(Serper::new(key.clone())?),
+            None => None,
+        };
         let engines = match opts.engines {
             SearchEngines::Auto => self.engines,
             pinned => pinned,
@@ -1348,10 +1321,14 @@ impl AppState {
         let lanes = select_lanes(
             engines,
             obscura.as_ref(),
-            jina.as_ref(),
+            serper.as_ref(),
             tune.search_lane_timeout,
         )?;
-        let (backend, fallback) = select_backend(obscura.as_ref(), jina.as_ref())?;
+        let backend = Backend::Obscura(
+            obscura
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("obscura is not available"))?,
+        );
 
         let search_cache = tune
             .search_cache
@@ -1362,7 +1339,9 @@ impl AppState {
             self.creds.typesafe_key.clone(),
             tune.max_retries,
             tune.http_timeout,
-        )?;
+        )?
+        .with_model(self.creds.judge_model.clone())
+        .with_zdr(self.creds.llm_zdr);
 
         let writer_tc = opts.thinking_control.unwrap_or(self.thinking_control);
         let planner_tc = opts
@@ -1378,7 +1357,8 @@ impl AppState {
             tune.max_retries,
             tune.http_timeout,
             writer_tc,
-        )?;
+        )?
+        .with_zdr(self.creds.llm_zdr);
         let planner = Llm::new(
             self.creds.planner_endpoint.clone(),
             self.creds.planner_key.clone(),
@@ -1388,7 +1368,8 @@ impl AppState {
             tune.max_retries,
             tune.http_timeout,
             planner_tc,
-        )?;
+        )?
+        .with_zdr(self.creds.llm_zdr);
         // A request naming a writer but no extraction model gets its writer
         // for extraction too, as before the extraction setting existed.
         let extract_model = opts
@@ -1407,11 +1388,11 @@ impl AppState {
             tune.max_retries,
             tune.http_timeout,
             writer_tc,
-        )?;
+        )?
+        .with_zdr(self.creds.llm_zdr);
 
         let fetcher = Fetcher::new(backend, Duration::from_secs(20))?
             .with_lanes(lanes)
-            .with_fallback(fallback)
             .with_search_cache(search_cache);
 
         Ok(Scout {
@@ -2517,7 +2498,7 @@ mod tests {
     fn unknown_enum_value_lists_the_allowed_ones() {
         let err = RunOptions::from_map(&opts(&[("search_engines", json!("bing"))])).unwrap_err();
         assert!(err.contains("bing"), "{err}");
-        assert!(err.contains("ddg") && err.contains("jina"), "{err}");
+        assert!(err.contains("ddg") && err.contains("serper"), "{err}");
     }
 
     #[test]
@@ -2595,18 +2576,44 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("ddg") && err.contains("obscura"), "{err}");
-        let err = select_lanes(SearchEngines::Jina, None, None, d)
+        let err = select_lanes(SearchEngines::Serper, None, None, d)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("jina") && err.contains("key"), "{err}");
-        assert!(select_lanes(SearchEngines::Auto, None, None, d).is_err());
-        assert!(select_backend(None, None).is_err());
-        // Without obscura, Jina fetches alone and has nothing to fall back to.
+        assert!(
+            err.contains("serper") && err.contains("SERPER_API_KEY"),
+            "{err}"
+        );
+        let err = select_lanes(SearchEngines::Auto, None, None, d)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SERPER_API_KEY"), "{err}");
+    }
+
+    #[test]
+    fn auto_lanes_follow_the_key_and_obscura() {
+        let d = Duration::from_secs(1);
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let jina = Jina::new("k".into(), 1, Duration::from_secs(1)).unwrap();
-        let (backend, fallback) = select_backend(None, Some(&jina)).unwrap();
-        assert_eq!(backend.name(), "jina");
-        assert!(fallback.is_none());
+        let serper = Serper::new("fake-key".into()).unwrap();
+        let ids = |l: Vec<SearchLane>| l.iter().map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(select_lanes(SearchEngines::Auto, None, Some(&serper), d).unwrap()),
+            vec!["serper"]
+        );
+        let obscura = Obscura::stub();
+        assert_eq!(
+            ids(select_lanes(SearchEngines::Auto, Some(&obscura), None, d).unwrap()),
+            vec!["ddg"],
+            "no key: DuckDuckGo alone"
+        );
+        assert_eq!(
+            ids(select_lanes(SearchEngines::Auto, Some(&obscura), Some(&serper), d).unwrap()),
+            vec!["serper"],
+            "a key: Serper alone, so no batch waits out a blocked DDG lane"
+        );
+        assert_eq!(
+            ids(select_lanes(SearchEngines::Serper, Some(&obscura), Some(&serper), d).unwrap()),
+            vec!["serper"]
+        );
     }
 
     #[test]
@@ -2836,6 +2843,7 @@ mod tests {
             Credentials {
                 typesafe_key: "test-key".into(),
                 typesafe_endpoint: "https://api.example/v1/systemone".into(),
+                judge_model: "jev-latest".into(),
                 llm_key: "test-key".into(),
                 llm_endpoint: "https://api.example/v1/chat/completions".into(),
                 llm_model: "test-model".into(),
@@ -2843,9 +2851,9 @@ mod tests {
                 extract_model: "test-model".into(),
                 planner_endpoint: "https://api.example/v1/chat/completions".into(),
                 planner_key: "test-key".into(),
-                jina_key: None,
+                serper_key: None,
+                llm_zdr: true,
             },
-            None,
             None,
             SearchEngines::Auto,
             ThinkingControl::Off,

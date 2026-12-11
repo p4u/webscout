@@ -188,6 +188,18 @@ fn payload_downcast(p: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 impl Obscura {
+    /// A handle that is never run, for tests of code that only holds one.
+    #[cfg(test)]
+    pub(crate) fn stub() -> Self {
+        Self {
+            bin: "obscura".to_string(),
+            stealth: false,
+            obey_robots: false,
+            concurrency: 1,
+            timeout: Duration::from_secs(1),
+        }
+    }
+
     /// Locate the binary and confirm it runs.
     ///
     /// Checked once at startup rather than on first use, so a missing dependency is
@@ -554,272 +566,128 @@ fn percent_encoding_recover(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Fetching through Jina's hosted search and reader APIs.
-///
-/// An alternative to running obscura locally, selected by supplying a Jina key. The
-/// trade is straightforward: page rendering moves off this machine — the single
-/// largest cost in every profile, and CPU-bound, so it does not scale with anything
-/// you can configure — in exchange for a metered dependency on someone else's
-/// service.
-///
-/// It clears the bar that matters. `r.jina.ai` renders JavaScript server-side, so the
-/// public register whose 37 email addresses exist only after its scripts run comes
-/// back complete, which is the case that defeats every naive fetcher.
+/// Search through Serper's Google results API (`google.serper.dev`).
 #[derive(Debug, Clone)]
-pub struct Jina {
+pub struct Serper {
     http: reqwest::Client,
     key: String,
     pub concurrency: usize,
 }
 
-/// One hit from `s.jina.ai`.
-#[derive(Debug, Deserialize)]
-struct JinaSearchItem {
+/// Queries in flight at once on the Serper lane (typical latency 1-2.5 s each).
+const SERPER_CONCURRENCY: usize = 8;
+const SERPER_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Deserialize)]
+struct SerperItem {
     #[serde(default)]
     title: String,
     #[serde(default)]
-    url: String,
+    link: String,
     #[serde(default)]
-    description: String,
-    #[serde(default)]
-    content: String,
+    snippet: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct JinaSearchResponse {
+#[derive(Deserialize)]
+struct SerperResponse {
     #[serde(default)]
-    data: Vec<JinaSearchItem>,
+    organic: Vec<SerperItem>,
 }
 
-/// One page from `r.jina.ai`.
-#[derive(Debug, Deserialize)]
-struct JinaReadData {
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    content: String,
-    /// The status the *origin* returned, which is not the status of the Jina call.
-    ///
-    /// Jina answers 200 even when the site it read refused. Without this, a
-    /// Cloudflare interstitial arrives as ordinary content and "Why have I been
-    /// blocked? This website is using a security service…" gets screened, chunked
-    /// and offered to the model as evidence.
-    #[serde(rename = "httpStatus", default)]
-    http_status: Option<u16>,
+/// The organic results of a Serper response body; other sections are ignored.
+fn parse_serper(body: &str, limit: usize) -> Result<Vec<Hit>> {
+    let parsed: SerperResponse = serde_json::from_str(body).with_context(|| {
+        format!(
+            "parsing Serper response: {}",
+            body.chars().take(200).collect::<String>()
+        )
+    })?;
+    Ok(parsed
+        .organic
+        .into_iter()
+        .filter(|i| !i.link.is_empty())
+        .take(limit)
+        .map(|i| Hit {
+            title: i.title,
+            url: i.link,
+            snippet: i.snippet,
+            engines: Vec::new(),
+        })
+        .collect())
 }
 
-#[derive(Debug, Deserialize)]
-struct JinaReadResponse {
-    #[serde(default)]
-    data: Option<JinaReadData>,
-}
-
-impl Jina {
-    pub fn new(key: String, concurrency: usize, timeout: Duration) -> Result<Self> {
+impl Serper {
+    pub fn new(key: String) -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
-                .timeout(timeout)
+                .timeout(SERPER_TIMEOUT)
                 .build()
-                .context("building the Jina HTTP client")?,
+                .context("building the Serper HTTP client")?,
             key,
-            concurrency: concurrency.max(1),
+            concurrency: SERPER_CONCURRENCY,
         })
     }
 
-    /// Run several searches, one request each, concurrently.
-    ///
-    /// Unlike obscura there is no batch endpoint, but these are ordinary HTTP calls
-    /// rather than browser renders, so running them in parallel costs nothing local.
+    /// Run several searches, one request each, concurrently. A failed query
+    /// yields no hits; the batch logs one warning with the first failure.
     pub async fn search_many(&self, queries: &[String], limit: usize) -> Vec<(String, Vec<Hit>)> {
         use futures::stream::{self, StreamExt};
 
-        // `buffer_unordered` yields results as they finish; without the sort
-        // below callers zipping this against `queries` by position would pair
-        // each pair with some *other* pair's hits. The scout enrich stage
-        // learned this the hard way. Callers should key by query string
-        // regardless — this sort is belt-and-braces.
-        let mut results: Vec<(usize, String, Vec<Hit>)> =
+        let mut results: Vec<(usize, String, Vec<Hit>, Option<String>)> =
             stream::iter(queries.iter().cloned().enumerate())
                 .map(|(idx, q)| async move {
-                    let hits = match self.search_one(&q, limit).await {
-                        Ok(h) => h,
-                        Err(e) => {
-                            tracing::warn!(query = %q, error = %e, "jina search failed");
-                            Vec::new()
-                        }
-                    };
-                    if hits.is_empty() {
-                        tracing::debug!(query = %q, "search returned nothing");
+                    match self.search_one(&q, limit).await {
+                        Ok(hits) => (idx, q, hits, None),
+                        Err(e) => (idx, q, Vec::new(), Some(e.to_string())),
                     }
-                    (idx, q, hits)
                 })
                 .buffer_unordered(self.concurrency)
                 .collect()
                 .await;
-        results.sort_by_key(|(i, _, _)| *i);
-        results.into_iter().map(|(_, q, h)| (q, h)).collect()
+        results.sort_by_key(|(i, ..)| *i);
+        let failed = results.iter().filter(|r| r.3.is_some()).count();
+        if let Some(first) = results.iter().find_map(|r| r.3.as_deref()) {
+            tracing::warn!(failed, queries = queries.len(), error = %first, "serper search failed");
+        }
+        results.into_iter().map(|(_, q, h, _)| (q, h)).collect()
     }
 
+    /// One query, retried once after a short pause on 5xx or 429.
     async fn search_one(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
-        let resp = self
-            .http
-            .get(format!("https://s.jina.ai/?q={}", urlencode(query)))
-            .bearer_auth(&self.key)
-            .header("Accept", "application/json")
-            // Snippets are all triage needs, and full page content here would cost
-            // tokens on results we are about to discard.
-            .header("X-Respond-With", "no-content")
-            .send()
-            .await
-            .context("sending Jina search request")?;
-
-        let status = resp.status();
-        let raw = resp.text().await.context("reading Jina search response")?;
-        if !status.is_success() {
+        let mut attempt = 0;
+        loop {
+            let resp = self
+                .http
+                .post("https://google.serper.dev/search")
+                .header("X-API-KEY", &self.key)
+                .json(&serde_json::json!({ "q": query, "num": 10 }))
+                .send()
+                .await
+                .context("sending Serper request")?;
+            let status = resp.status();
+            let raw = resp.text().await.context("reading Serper response")?;
+            if status.is_success() {
+                return parse_serper(&raw, limit);
+            }
+            if attempt == 0 && (status.is_server_error() || status.as_u16() == 429) {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                continue;
+            }
             bail!(
-                "jina search returned HTTP {status}: {}",
-                crate::llm::truncate(&raw, 300)
+                "serper returned HTTP {status}: {}",
+                raw.chars().take(200).collect::<String>()
             );
         }
-
-        let parsed: JinaSearchResponse = serde_json::from_str(&raw).with_context(|| {
-            format!(
-                "parsing Jina search response: {}",
-                crate::llm::truncate(&raw, 300)
-            )
-        })?;
-
-        let hits = parsed
-            .data
-            .into_iter()
-            .filter(|i| !i.url.is_empty() && !i.title.is_empty())
-            .map(|i| Hit {
-                title: i.title,
-                url: i.url,
-                snippet: if i.description.is_empty() {
-                    crate::llm::truncate(&i.content, 300).to_string()
-                } else {
-                    i.description
-                },
-                engines: vec!["jina".to_string()],
-            })
-            .collect();
-        Ok(dedupe_hits(hits, limit))
-    }
-
-    /// Read many pages concurrently.
-    pub async fn fetch_many(&self, urls: &[String]) -> Vec<PageContent> {
-        use futures::stream::{self, StreamExt};
-        if urls.is_empty() {
-            return Vec::new();
-        }
-        let started = std::time::Instant::now();
-
-        let pages: Vec<Option<PageContent>> = stream::iter(urls.to_vec())
-            .map(|u| async move {
-                match self.read_one(&u).await {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        tracing::debug!(url = %u, error = %e, "jina read failed");
-                        None
-                    }
-                }
-            })
-            .buffer_unordered(self.concurrency)
-            .collect()
-            .await;
-
-        let pages: Vec<PageContent> = pages.into_iter().flatten().collect();
-        tracing::info!(
-            requested = urls.len(),
-            read = pages.len(),
-            ms = started.elapsed().as_millis(),
-            "page batch read (jina)"
-        );
-        pages
-    }
-
-    async fn read_one(&self, url: &str) -> Result<PageContent> {
-        let resp = self
-            .http
-            .get(format!("https://r.jina.ai/{url}"))
-            .bearer_auth(&self.key)
-            .header("Accept", "application/json")
-            // Ask r.jina.ai to append a "Links/Buttons" section to the
-            // returned markdown. This is what makes follow_links work with
-            // the Jina backend — without it PageContent.links was empty on
-            // every discovery page and links_followed stayed at zero.
-            .header("X-With-Links-Summary", "true")
-            .send()
-            .await
-            .context("sending Jina read request")?;
-
-        let status = resp.status();
-        let raw = resp.text().await.context("reading Jina read response")?;
-        if !status.is_success() {
-            bail!(
-                "jina read returned HTTP {status}: {}",
-                crate::llm::truncate(&raw, 300)
-            );
-        }
-
-        let parsed: JinaReadResponse = serde_json::from_str(&raw)
-            .with_context(|| format!("parsing Jina read response for {url}"))?;
-        let data = parsed
-            .data
-            .ok_or_else(|| anyhow!("jina returned no data for {url}"))?;
-
-        if let Some(code) = data.http_status
-            && !(200..300).contains(&code)
-        {
-            bail!("{url} returned HTTP {code} to the reader (likely blocked or missing)");
-        }
-        if data.content.trim().is_empty() {
-            bail!("{url} returned no readable text");
-        }
-        let final_url = if data.url.is_empty() {
-            url.to_string()
-        } else {
-            data.url
-        };
-        // Resolve relative markdown links against the *final* URL where
-        // possible; fall back to the requested URL if the final one won't
-        // parse as a base.
-        let link_base = if url::Url::parse(&final_url).is_ok() {
-            final_url.as_str()
-        } else {
-            url
-        };
-        let links = extract_markdown_links(&data.content, link_base);
-        Ok(PageContent {
-            url: final_url,
-            requested_url: url.to_string(),
-            title: data.title,
-            text: data.content,
-            links,
-            // Jina renders server-side, so its output already reflects JavaScript.
-            // Marking it rendered stops the caller spending a second read trying to
-            // "recover" a page that is already complete.
-            rendered: true,
-        })
     }
 }
 
 /// One search engine, as a lane that can run beside the others.
 ///
-/// Fetching and searching used to be the same either/or switch: supplying a
-/// Jina key moved *both* to Jina and silently turned DuckDuckGo off, so a run
-/// with a key never saw a second engine's opinion. `Backend` still decides who
-/// fetches pages; lanes decide who searches, and several can run at once.
-///
-/// Measured 2026-09-18, which is why there are only two lanes: `html.duckduckgo.com`
-/// returns 10 clean results per query, and Jina's endpoint works. Bing scraped
-/// through obscura returns 10 nodes of unrelated content behind `bing.com/ck/a?`
-/// redirects; Brave, Mojeek, Startpage and Ecosia return interstitials or
-/// near-empty bodies (438–4086 chars, zero result selectors). Adding a third
-/// engine when one becomes usable is a `LaneEngine` variant, not a refactor.
+/// `Backend` decides who fetches pages; lanes decide who searches, and several
+/// run at once. Measured 2026-12-11: DuckDuckGo, Google, Startpage, Mojeek and
+/// Ecosia serve captchas to scraped traffic and Bing returns degraded results,
+/// so search goes through Serper's API, with DuckDuckGo kept as a free second lane.
 #[derive(Debug, Clone)]
 pub struct SearchLane {
     /// Short, stable identifier. Recorded in `Hit.engines` and used as part of
@@ -835,8 +703,8 @@ pub struct SearchLane {
 enum LaneEngine {
     /// DuckDuckGo's HTML endpoint, scraped through obscura.
     Ddg(Obscura),
-    /// Jina's hosted search endpoint.
-    Jina(Jina),
+    /// Serper's Google results API.
+    Serper(Serper),
 }
 
 /// Default per-lane deadline. Twenty seconds is roughly three times the
@@ -853,10 +721,10 @@ impl SearchLane {
         }
     }
 
-    pub fn jina(jina: Jina, deadline: Duration) -> Self {
+    pub fn serper(serper: Serper, deadline: Duration) -> Self {
         Self {
-            id: "jina",
-            engine: LaneEngine::Jina(jina),
+            id: "serper",
+            engine: LaneEngine::Serper(serper),
             deadline,
         }
     }
@@ -865,7 +733,7 @@ impl SearchLane {
     fn concurrency(&self) -> usize {
         match &self.engine {
             LaneEngine::Ddg(o) => o.concurrency,
-            LaneEngine::Jina(j) => j.concurrency,
+            LaneEngine::Serper(s) => s.concurrency,
         }
     }
 
@@ -873,7 +741,7 @@ impl SearchLane {
     pub async fn search(&self, queries: &[String], limit: usize) -> Vec<(String, Vec<Hit>)> {
         let mut out = match &self.engine {
             LaneEngine::Ddg(o) => o.search_many(queries, limit).await,
-            LaneEngine::Jina(j) => j.search_many(queries, limit).await,
+            LaneEngine::Serper(s) => s.search_many(queries, limit).await,
         };
         for (_, hits) in out.iter_mut() {
             for h in hits.iter_mut() {
@@ -909,22 +777,18 @@ pub fn lane_budget(per_wave: Duration, queries: usize, concurrency: usize) -> Du
 pub enum Backend {
     /// The obscura binary, running locally.
     Obscura(Obscura),
-    /// Jina's hosted search and reader.
-    Jina(Jina),
 }
 
 impl Backend {
     pub fn name(&self) -> &'static str {
         match self {
             Backend::Obscura(_) => "obscura",
-            Backend::Jina(_) => "jina",
         }
     }
 
     pub fn concurrency(&self) -> usize {
         match self {
             Backend::Obscura(o) => o.concurrency,
-            Backend::Jina(j) => j.concurrency,
         }
     }
 
@@ -934,14 +798,12 @@ impl Backend {
     pub fn default_lane(&self, deadline: Duration) -> SearchLane {
         match self {
             Backend::Obscura(o) => SearchLane::ddg(o.clone(), deadline),
-            Backend::Jina(j) => SearchLane::jina(j.clone(), deadline),
         }
     }
 
     async fn fetch_many(&self, urls: &[String]) -> Vec<PageContent> {
         match self {
             Backend::Obscura(o) => o.fetch_many(urls).await,
-            Backend::Jina(j) => j.fetch_many(urls).await,
         }
     }
 }
@@ -974,29 +836,7 @@ pub struct Fetcher {
     /// Consecutive search batches that came back empty on every lane, even
     /// after their retry; sets how long the next retry waits.
     empty_streak: std::sync::atomic::AtomicUsize,
-    /// Jina's reader, for pages the backend returned empty or failed on
-    /// (`api::select_backend`); `None` without a key or when Jina is itself
-    /// the backend.
-    fallback: Option<Jina>,
 }
-
-/// The URLs of `urls` with no page in `pages`, or only one whose text is
-/// shorter than `JINA_FALLBACK_MIN_TEXT` — what the Jina fallback reads.
-fn unread_urls(urls: &[String], pages: &[PageContent]) -> Vec<String> {
-    urls.iter()
-        .filter(|u| {
-            !pages.iter().any(|p| {
-                (p.requested_url == **u || p.url == **u)
-                    && p.text.trim().len() >= JINA_FALLBACK_MIN_TEXT
-            })
-        })
-        .cloned()
-        .collect()
-}
-
-/// Below this many characters a rendered page counts as unread and Jina's
-/// reader gets a turn (see `Fetcher::with_jina_fallback`).
-const JINA_FALLBACK_MIN_TEXT: usize = 200;
 
 /// Pauses before re-running a search batch that came back empty everywhere
 /// (see `Fetcher::search_many`), by how many batches in a row already did.
@@ -1018,7 +858,6 @@ impl Fetcher {
             search_cache: None,
             lane_failures: std::sync::atomic::AtomicUsize::new(0),
             empty_streak: std::sync::atomic::AtomicUsize::new(0),
-            fallback: None,
             http: reqwest::Client::builder()
                 .timeout(timeout)
                 // Sites serve very different markup to something that looks like a
@@ -1048,7 +887,7 @@ impl Fetcher {
     /// Search every enabled lane concurrently and merge the results.
     ///
     /// Searching is not the fetch backend's job: obscura batches DuckDuckGo
-    /// result pages into one process and Jina has a purpose-built endpoint,
+    /// result pages into one process and Serper has a purpose-built endpoint,
     /// and running both is strictly better than picking one — a URL two
     /// engines return is a free prior that costs no Jev tokens. Neither
     /// benefits from the plain-HTTP path, which would just be scraping a SERP
@@ -1249,20 +1088,14 @@ impl Fetcher {
         tracing::debug!(urls = ?urls, rendering = ?needs_render, "fetch batch split");
 
         let http_count = pages.len();
-        let mut fallback_count = 0usize;
         if !needs_render.is_empty() {
-            let rendered = self.backend.fetch_many(&needs_render).await;
-            let before = rendered.len();
-            let rendered = self.with_jina_fallback(&needs_render, rendered).await;
-            fallback_count = rendered.len().saturating_sub(before);
-            pages.extend(rendered);
+            pages.extend(self.backend.fetch_many(&needs_render).await);
         }
 
         tracing::info!(
             requested = urls.len(),
             http = http_count,
-            rendered = pages.len() - http_count - fallback_count,
-            jina = fallback_count,
+            rendered = pages.len() - http_count,
             ms = started.elapsed().as_millis(),
             "page batch read"
         );
@@ -1272,44 +1105,7 @@ impl Fetcher {
     /// Render exactly these URLs with the browser, skipping the HTTP path.
     /// Used when a page passed triage over HTTP and then yielded nothing.
     pub async fn render_many(&self, urls: &[String]) -> Vec<PageContent> {
-        let rendered = self.backend.fetch_many(urls).await;
-        self.with_jina_fallback(urls, rendered).await
-    }
-
-    /// Use Jina's reader with obscura, not instead of it.
-    pub fn with_fallback(mut self, jina: Option<Jina>) -> Self {
-        self.fallback = jina;
-        self
-    }
-
-    /// `pages` plus a Jina read of every URL in `urls` the backend returned
-    /// nothing or only blank text for. An empty render is dropped in favour
-    /// of Jina's copy when Jina reads it; kept when Jina fails too.
-    async fn with_jina_fallback(
-        &self,
-        urls: &[String],
-        pages: Vec<PageContent>,
-    ) -> Vec<PageContent> {
-        let Some(jina) = &self.fallback else {
-            return pages;
-        };
-        let got = |u: &str, p: &PageContent| p.requested_url == u || p.url == u;
-        let missing = unread_urls(urls, &pages);
-        if missing.is_empty() {
-            return pages;
-        }
-        let read = jina.fetch_many(&missing).await;
-        tracing::info!(
-            missing = missing.len(),
-            read = read.len(),
-            "pages obscura could not read, read through Jina"
-        );
-        let mut out: Vec<PageContent> = pages
-            .into_iter()
-            .filter(|p| !read.iter().any(|r| got(&r.requested_url, p)))
-            .collect();
-        out.extend(read);
-        out
+        self.backend.fetch_many(urls).await
     }
 
     async fn try_http(&self, url: &str) -> Option<PageContent> {
@@ -2279,156 +2075,6 @@ pub fn extract_links(html: &str, base: &str) -> Vec<Link> {
     links
 }
 
-/// Extract links from markdown text. Handles both `[text](url)` links and
-/// bare `http(s)://…` URLs. Relative hrefs are resolved against `base`, and
-/// unwanted schemes / fragments / duplicates are filtered exactly as in
-/// `extract_links`. Result is capped at 300 entries.
-///
-/// This exists because the Jina reader returns markdown rather than HTML.
-/// Even with `X-With-Links-Summary: true` the "Links/Buttons" section is
-/// appended as more markdown, so a single markdown-aware extractor covers
-/// both cases and needs no bespoke parser for the summary block.
-pub fn extract_markdown_links(md: &str, base: &str) -> Vec<Link> {
-    let Ok(base_url) = url::Url::parse(base) else {
-        return Vec::new();
-    };
-
-    let bytes = md.as_bytes();
-    let mut links: Vec<Link> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    let push = |href_raw: &str,
-                text: &str,
-                links: &mut Vec<Link>,
-                seen: &mut std::collections::HashSet<String>| {
-        if links.len() >= 300 {
-            return;
-        }
-        let href_raw = href_raw.trim();
-        if href_raw.is_empty() {
-            return;
-        }
-        let hl = href_raw.to_ascii_lowercase();
-        if hl.starts_with("javascript:")
-            || hl.starts_with("mailto:")
-            || hl.starts_with("tel:")
-            || href_raw.starts_with('#')
-        {
-            return;
-        }
-        let resolved = match base_url.join(href_raw) {
-            Ok(u) => u.to_string(),
-            Err(_) => return,
-        };
-        if !seen.insert(resolved.clone()) {
-            return;
-        }
-        let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let text: String = collapsed.chars().take(160).collect();
-        links.push(Link {
-            href: resolved,
-            text,
-        });
-    };
-
-    // Pass 1: `[text](url)` — walk the string, matching brackets manually so
-    // nested `[]` inside text (image alts, etc.) don't confuse us.
-    let mut i = 0;
-    while i < bytes.len() && links.len() < 300 {
-        if bytes[i] == b'[' {
-            // Find the matching `]` at depth 0.
-            let mut depth = 1;
-            let mut j = i + 1;
-            while j < bytes.len() {
-                match bytes[j] {
-                    b'[' => depth += 1,
-                    b']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    b'\\' => j += 1, // skip escaped char
-                    _ => {}
-                }
-                j += 1;
-            }
-            if depth != 0 || j >= bytes.len() || bytes.get(j + 1) != Some(&b'(') {
-                i += 1;
-                continue;
-            }
-            let text_start = i + 1;
-            let text_end = j;
-            // Find matching ')'.
-            let mut k = j + 2;
-            let mut pdepth = 1;
-            while k < bytes.len() {
-                match bytes[k] {
-                    b'(' => pdepth += 1,
-                    b')' => {
-                        pdepth -= 1;
-                        if pdepth == 0 {
-                            break;
-                        }
-                    }
-                    b'\\' => k += 1,
-                    _ => {}
-                }
-                k += 1;
-            }
-            if pdepth != 0 || k >= bytes.len() {
-                i += 1;
-                continue;
-            }
-            let url_raw = &md[j + 2..k];
-            // Markdown allows a title after the URL: `(url "title")`. Strip.
-            let url_only = url_raw
-                .split_once(|c: char| c.is_whitespace())
-                .map(|(u, _)| u)
-                .unwrap_or(url_raw);
-            let text = &md[text_start..text_end];
-            push(url_only, text, &mut links, &mut seen);
-            i = k + 1;
-        } else {
-            i += 1;
-        }
-    }
-
-    // Pass 2: bare URLs. Scan for `http://` / `https://` occurrences not
-    // already emitted, and take the URL up to the next whitespace, `)`, `]`,
-    // `>`, or `"`. Trailing punctuation (`.,;:!?`) is stripped.
-    let lower = md.to_ascii_lowercase();
-    let mut pos = 0;
-    while links.len() < 300 {
-        let http_at = lower[pos..].find("http://").map(|i| pos + i);
-        let https_at = lower[pos..].find("https://").map(|i| pos + i);
-        let start = match (http_at, https_at) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => break,
-        };
-        let end = md[start..]
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '<' | '\''))
-            .map(|o| start + o)
-            .unwrap_or(md.len());
-        let mut url = &md[start..end];
-        while let Some(last) = url.chars().last() {
-            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
-                url = &url[..url.len() - last.len_utf8()];
-            } else {
-                break;
-            }
-        }
-        if !url.is_empty() {
-            push(url, "", &mut links, &mut seen);
-        }
-        pos = end;
-    }
-
-    links
-}
-
 /// Extract the value of a named HTML attribute from a tag string such as
 /// `<a href="/path" class="x">`. Works on both quoted and unquoted values.
 ///
@@ -2693,8 +2339,12 @@ mod tests {
 
     fn plain_fetcher() -> Fetcher {
         install_crypto();
-        let jina = Jina::new("k".into(), 1, Duration::from_secs(2)).unwrap();
-        Fetcher::new(Backend::Jina(jina), Duration::from_secs(5)).unwrap()
+        Fetcher::new(test_backend(), Duration::from_secs(5)).unwrap()
+    }
+
+    /// An obscura handle that is never run: these tests make no browser call.
+    fn test_backend() -> Backend {
+        Backend::Obscura(Obscura::stub())
     }
 
     #[tokio::test]
@@ -2890,91 +2540,6 @@ mod tests {
         assert_eq!(links[0].text.chars().count(), 160);
     }
 
-    // --- extract_markdown_links tests --------------------------------------
-
-    #[test]
-    fn extract_markdown_links_parses_inline_links_and_resolves_relative() {
-        let md = "See [About](/about) or [Home](https://example.com/).";
-        let links = extract_markdown_links(md, "https://example.com/base/");
-        assert_eq!(links.len(), 2);
-        assert_eq!(links[0].href, "https://example.com/about");
-        assert_eq!(links[0].text, "About");
-        assert_eq!(links[1].href, "https://example.com/");
-        assert_eq!(links[1].text, "Home");
-    }
-
-    #[test]
-    fn extract_markdown_links_captures_bare_urls() {
-        let md = "raw: https://a.example/x and also http://b.example/y.";
-        let links = extract_markdown_links(md, "https://base.example/");
-        let hrefs: Vec<&str> = links.iter().map(|l| l.href.as_str()).collect();
-        assert!(hrefs.contains(&"https://a.example/x"));
-        assert!(hrefs.contains(&"http://b.example/y"));
-    }
-
-    #[test]
-    fn extract_markdown_links_deduplicates_across_forms() {
-        let md = "[X](https://a.example/x) and again: https://a.example/x";
-        let links = extract_markdown_links(md, "https://base.example/");
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].href, "https://a.example/x");
-    }
-
-    #[test]
-    fn extract_markdown_links_skips_unwanted_schemes_and_fragments() {
-        let md = "[m](mailto:a@b.com) [t](tel:+1) [j](javascript:alert(1)) [a](#top) [ok](/ok)";
-        let links = extract_markdown_links(md, "https://example.com/");
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].href, "https://example.com/ok");
-    }
-
-    #[test]
-    fn extract_markdown_links_strips_trailing_punctuation_on_bare_urls() {
-        let md = "See https://a.example/x, and https://b.example/y.";
-        let links = extract_markdown_links(md, "https://base.example/");
-        let hrefs: Vec<&str> = links.iter().map(|l| l.href.as_str()).collect();
-        assert!(hrefs.contains(&"https://a.example/x"));
-        assert!(hrefs.contains(&"https://b.example/y"));
-    }
-
-    #[test]
-    fn extract_markdown_links_handles_title_after_url() {
-        let md = r#"[Docs](https://example.com/docs "The docs")"#;
-        let links = extract_markdown_links(md, "https://example.com/");
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].href, "https://example.com/docs");
-    }
-
-    #[test]
-    fn extract_markdown_links_caps_at_300() {
-        let mut md = String::new();
-        for i in 0..400 {
-            md.push_str(&format!("[L{i}](/p{i}) "));
-        }
-        let links = extract_markdown_links(&md, "https://example.com/");
-        assert_eq!(links.len(), 300);
-    }
-
-    #[test]
-    fn extract_markdown_links_parses_links_summary_section() {
-        // What r.jina.ai actually appends when X-With-Links-Summary is set:
-        // a markdown "Links/Buttons" section. The same extractor handles it.
-        let md = "\n\nLinks/Buttons:\n\n- [Contact](/contact)\n- [Register](https://reg.example/)";
-        let links = extract_markdown_links(md, "https://ayto.example/");
-        let hrefs: Vec<&str> = links.iter().map(|l| l.href.as_str()).collect();
-        assert!(hrefs.contains(&"https://ayto.example/contact"));
-        assert!(hrefs.contains(&"https://reg.example/"));
-    }
-
-    #[test]
-    fn extract_markdown_links_truncates_text_at_160_chars() {
-        let long = "a".repeat(300);
-        let md = format!("[{long}](/p)");
-        let links = extract_markdown_links(&md, "https://example.com/");
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].text.chars().count(), 160);
-    }
-
     // --- unwrap_redirect tests ----------------------------------------------
 
     #[test]
@@ -3071,18 +2636,17 @@ mod tests {
 
         let cache = crate::search_cache::SearchCache::new(&dir, Duration::from_secs(600));
         cache.put(
-            "jina",
+            "serper",
             "decidim partners",
             5,
-            &[hit("A", "https://a.example/", "s", "jina")],
+            &[hit("A", "https://a.example/", "s", "serper")],
         );
 
-        // A Jina client makes no request until it is asked to search, and the
-        // cache means it never is. The key is a placeholder for that reason.
-        let jina = Jina::new("test-key".into(), 2, Duration::from_secs(1)).unwrap();
-        let fetcher = Fetcher::new(Backend::Jina(jina.clone()), Duration::from_secs(1))
+        // The cache means the lane is never asked to search; the key is a placeholder.
+        let serper = Serper::new("test-key".into()).unwrap();
+        let fetcher = Fetcher::new(test_backend(), Duration::from_secs(1))
             .unwrap()
-            .with_lanes(vec![SearchLane::jina(jina, Duration::from_millis(50))])
+            .with_lanes(vec![SearchLane::serper(serper, Duration::from_millis(50))])
             .with_search_cache(Some(cache));
 
         let out = fetcher
@@ -3095,7 +2659,7 @@ mod tests {
         );
         assert_eq!(out[0].1.len(), 1);
         assert_eq!(out[0].1[0].url, "https://a.example/");
-        assert_eq!(out[0].1[0].engines, vec!["jina".to_string()]);
+        assert_eq!(out[0].1[0].engines, vec!["serper".to_string()]);
 
         let (hits, misses, bytes) = fetcher.search_cache.as_ref().unwrap().summary();
         assert_eq!((hits, misses), (1, 0));
@@ -3104,42 +2668,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn unread_urls_are_the_missing_and_the_blank() {
-        let page = |u: &str, text: &str| PageContent {
-            url: format!("{u}/final"),
-            requested_url: u.to_string(),
-            title: String::new(),
-            text: text.to_string(),
-            links: Vec::new(),
-            rendered: true,
-        };
-        let urls: Vec<String> = [
-            "https://a.example",
-            "https://b.example",
-            "https://c.example",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let pages = vec![
-            page("https://a.example", &"real content ".repeat(30)),
-            page("https://b.example", "Loading…"),
-        ];
-        assert_eq!(
-            unread_urls(&urls, &pages),
-            vec![
-                "https://b.example".to_string(),
-                "https://c.example".to_string()
-            ]
-        );
-    }
-
     #[tokio::test]
     async fn search_many_with_no_lanes_returns_empty_results_per_query() {
         install_crypto();
-        let jina = Jina::new("k".into(), 1, Duration::from_secs(1)).unwrap();
-        let fetcher = Fetcher::new(Backend::Jina(jina), Duration::from_secs(1))
+        let fetcher = Fetcher::new(test_backend(), Duration::from_secs(1))
             .unwrap()
             .with_lanes(Vec::new());
         let out = fetcher.search_many(&["q".to_string()], 3).await;
@@ -3163,12 +2695,36 @@ mod tests {
     }
 
     #[test]
+    fn parse_serper_maps_organic_results_to_hits() {
+        let body = r#"{"organic":[
+            {"title":"A","link":"https://a.example/","snippet":"about a","position":1},
+            {"title":"B","link":"https://b.example/","position":2,"date":"1 day ago"},
+            {"title":"C","link":"https://c.example/","snippet":"c"}],
+            "knowledgeGraph":{"title":"x"},"credits":1}"#;
+        let hits = parse_serper(body, 2).unwrap();
+        assert_eq!(hits.len(), 2, "limit applies");
+        assert_eq!(hits[0].url, "https://a.example/");
+        assert_eq!(hits[0].snippet, "about a");
+        assert_eq!(hits[1].snippet, "", "a missing snippet is empty");
+    }
+
+    #[test]
+    fn parse_serper_tolerates_empty_and_missing_organic() {
+        assert!(parse_serper(r#"{"organic":[]}"#, 10).unwrap().is_empty());
+        assert!(parse_serper(r#"{"credits":1}"#, 10).unwrap().is_empty());
+        assert!(parse_serper("not json", 10).is_err());
+    }
+
+    #[test]
     fn lane_ids_are_stable() {
         install_crypto();
         // The id is part of the cache key and of `Hit.engines`; changing one
         // silently invalidates cached entries and breaks engine reporting.
-        let jina = Jina::new("k".into(), 1, Duration::from_secs(1)).unwrap();
-        assert_eq!(SearchLane::jina(jina, DEFAULT_LANE_DEADLINE).id, "jina");
+        let serper = Serper::new("k".into()).unwrap();
+        assert_eq!(
+            SearchLane::serper(serper, DEFAULT_LANE_DEADLINE).id,
+            "serper"
+        );
         assert_eq!(DEFAULT_LANE_DEADLINE, Duration::from_secs(20));
     }
 
@@ -3322,33 +2878,33 @@ mod tests {
             hit("A", "https://www.a.example/x/", "short", "ddg"),
             hit("B", "https://b.example/", "b snippet", "ddg"),
         ];
-        let jina = vec![hit(
+        let serper = vec![hit(
             "A",
             "http://a.example/x?utm_source=news",
             "a much longer snippet",
-            "jina",
+            "serper",
         )];
 
-        let merged = merge_hits(vec![ddg, jina], 0);
+        let merged = merge_hits(vec![ddg, serper], 0);
         assert_eq!(merged.len(), 2, "the two forms of A are one page");
         let a = &merged[0];
-        assert_eq!(a.engines, vec!["ddg".to_string(), "jina".to_string()]);
+        assert_eq!(a.engines, vec!["ddg".to_string(), "serper".to_string()]);
         assert_eq!(a.snippet, "a much longer snippet", "longer snippet wins");
         assert_eq!(a.url, "https://www.a.example/x/", "first form is kept");
     }
 
     #[test]
     fn merge_hits_keeps_the_best_position_and_fills_empty_titles() {
-        // A is third on ddg and first on jina, so it should outrank B.
+        // A is third on ddg and first on serper, so it should outrank B.
         let ddg = vec![
             hit("B", "https://b.example/", "", "ddg"),
             hit("C", "https://c.example/", "", "ddg"),
             hit("", "https://a.example/", "", "ddg"),
         ];
-        let jina = vec![hit("A title", "https://a.example/", "", "jina")];
+        let serper = vec![hit("A title", "https://a.example/", "", "serper")];
 
-        let merged = merge_hits(vec![ddg, jina], 0);
-        // A was third on ddg and first on jina, and two engines returned it:
+        let merged = merge_hits(vec![ddg, serper], 0);
+        // A was third on ddg and first on serper, and two engines returned it:
         // best position plus agreement puts it ahead of B, which only ddg
         // ranked first.
         assert_eq!(merged[0].url, "https://a.example/");

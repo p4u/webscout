@@ -2011,10 +2011,10 @@ pub fn enrich_goal(m: &Mission, entity: &str, field: &str) -> String {
 /// or completeness, produce the hits for each pair.
 ///
 /// This exists because the two search backends have different ordering
-/// guarantees (Obscura preserves input order, Jina completes as it can) and
+/// guarantees (Obscura preserves input order, Serper completes as it can) and
 /// either may drop pairs whose search errored. Zipping by position, which is
 /// what enrich_round used to do, silently paired entity A with entity B's
-/// pages under Jina. Callers should always route through this helper (or an
+/// pages under Serper. Callers should always route through this helper (or an
 /// equivalent lookup by exact query string) instead of `.enumerate()`ing the
 /// fetcher's return value.
 pub(crate) fn pair_hits_by_query(
@@ -12658,7 +12658,7 @@ impl Scout {
         // H1 regression: enrichment used to zip `searches` against `pairs` by
         // position. That is only correct if the fetcher's `search_many`
         // preserves input order AND never drops empty queries — neither is
-        // guaranteed across backends (the Jina path was `buffer_unordered`
+        // guaranteed across backends (the Serper path is `buffer_unordered`
         // and completes in whatever order requests finish). Key by the exact
         // query string issued for each pair instead. See
         // `pair_hits_by_query` for the pure pairing helper.
@@ -17058,7 +17058,7 @@ mod tests {
     // ---------------------------------------------------------------
     // H1 pair-hits helper: the whole point is that pairs are looked up
     // by the query STRING that was issued for each pair, not by the
-    // position of the returned tuple. The regression was Jina's
+    // position of the returned tuple. The regression was the concurrent lane's
     // `buffer_unordered` returning results in completion order.
     // ---------------------------------------------------------------
 
@@ -17089,7 +17089,7 @@ mod tests {
 
     #[test]
     fn pair_hits_by_query_handles_missing_query() {
-        // Jina drops a query that erred; the pair still gets an empty vec
+        // A lane drops a query that erred; the pair still gets an empty vec
         // rather than another pair's hits.
         let queries: Vec<String> = vec!["q0".into(), "q1".into()];
         let searches: Vec<(String, Vec<Hit>)> = vec![("q1".into(), vec![hit("https://b/")])];

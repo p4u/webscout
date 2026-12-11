@@ -4,6 +4,7 @@
 !.env.example
 env
 *-api-key.txt
+*_api_key
 *.pem
 *.key
 

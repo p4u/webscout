@@ -52,8 +52,8 @@ COPY --from=builder /build/target/release/webscout /usr/local/bin/webscout
 # Verified 2026-09-21 on debian:bookworm-slim: the binaries need only libgcc,
 # libm and libc, all already present, and a real scrape of DuckDuckGo's HTML
 # endpoint returned 10 results from inside a bare container. Without them the
-# `ddg` search lane is unavailable, and a run with no Jina key exits at startup
-# because no search engine is left.
+# `ddg` search lane is unavailable and the run exits at startup, since obscura
+# is the only fetcher.
 ARG OBSCURA_URL=https://github.com/h4ckf0r0day/obscura/releases/latest/download/obscura-x86_64-linux.tar.gz
 RUN curl -fsSL "$OBSCURA_URL" -o /tmp/obscura.tar.gz \
     && tar xzf /tmp/obscura.tar.gz -C /usr/local/bin obscura obscura-worker \

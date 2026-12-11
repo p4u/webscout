@@ -215,6 +215,9 @@ struct SystemOneResponse {
 struct Usage {
     #[serde(default)]
     input_tokens: usize,
+    /// USD charged, reported by OpenRouter's Decisions API; absent on TypeSafe.
+    #[serde(default)]
+    cost: Option<f64>,
 }
 
 /// Answers keyed by the question id you supplied.
@@ -287,6 +290,8 @@ impl Answers {
 struct Counters {
     requests: AtomicUsize,
     input_tokens: AtomicUsize,
+    /// Reported cost in micro-USD, for endpoints that report one.
+    reported_micro_usd: AtomicU64,
     /// Calls that exhausted their retries back to back. Reset by any success.
     consecutive_failures: AtomicUsize,
     /// Exponential moving average of observed chars-per-token, stored as f64 bits.
@@ -303,6 +308,7 @@ impl Default for Counters {
         Self {
             requests: AtomicUsize::new(0),
             input_tokens: AtomicUsize::new(0),
+            reported_micro_usd: AtomicU64::new(0),
             consecutive_failures: AtomicUsize::new(0),
             // 2.0 is the measured worst case; see `budget_chars`.
             ratio_ema: AtomicU64::new(2.0_f64.to_bits()),
@@ -328,6 +334,8 @@ pub struct Jev {
     model: String,
     max_retries: usize,
     counters: Arc<Counters>,
+    /// Ask OpenRouter for zero-data-retention providers only.
+    zdr: bool,
 }
 
 impl Jev {
@@ -347,7 +355,19 @@ impl Jev {
             model: config::TYPESAFE_MODEL.to_string(),
             max_retries,
             counters: Arc::new(Counters::default()),
+            zdr: false,
         })
+    }
+
+    pub fn with_model(mut self, model: String) -> Self {
+        self.model = model;
+        self
+    }
+
+    /// Route to zero-data-retention providers; only OpenRouter has the option.
+    pub fn with_zdr(mut self, on: bool) -> Self {
+        self.zdr = on && crate::llm::is_openrouter(&self.endpoint);
+        self
     }
 
     /// Evaluate `state` against `questions`.
@@ -359,7 +379,10 @@ impl Jev {
         if questions.is_empty() {
             bail!("at least one question is required");
         }
-        let body = json!({"state": state, "model": self.model, "questions": questions});
+        let mut body = json!({"state": state, "model": self.model, "questions": questions});
+        if self.zdr {
+            body["provider"] = json!({"zdr": true});
+        }
 
         // Catch oversized requests here rather than paying a round trip to be
         // told. Two independent limits apply (measured 2026-09-18):
@@ -521,6 +544,11 @@ impl Jev {
         self.counters
             .input_tokens
             .fetch_add(parsed.usage.input_tokens, Ordering::Relaxed);
+        if let Some(c) = parsed.usage.cost.filter(|c| c.is_finite() && *c > 0.0) {
+            self.counters
+                .reported_micro_usd
+                .fetch_add((c * 1e6).round() as u64, Ordering::Relaxed);
+        }
         // Per-request usage, labelled by the request's question ids, so a
         // run's Jev spend can be attributed to the stage that asked: the ids
         // name it (`answered` is the evidence assessment, `k0…` the claim
@@ -586,11 +614,15 @@ impl Jev {
     pub fn stats(&self) -> (usize, usize, f64) {
         let requests = self.counters.requests.load(Ordering::Relaxed);
         let tokens = self.counters.input_tokens.load(Ordering::Relaxed);
-        (
-            requests,
-            tokens,
-            tokens as f64 * config::TYPESAFE_USD_PER_INPUT_TOKEN,
-        )
+        let reported = self.counters.reported_micro_usd.load(Ordering::Relaxed);
+        // A reported cost is the bill; Jev's list price is only the fallback
+        // for TypeSafe, which reports none.
+        let usd = if reported > 0 {
+            reported as f64 / 1e6
+        } else {
+            tokens as f64 * config::TYPESAFE_USD_PER_INPUT_TOKEN
+        };
+        (requests, tokens, usd)
     }
 }
 

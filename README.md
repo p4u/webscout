@@ -43,7 +43,7 @@ docker run --rm -p 8080:8080 \
 | `WEBSCOUT_DATA_DIR` | no | where the run log behind the Statistics tab is kept (`runs.jsonl`; `/data` in the image — mount a volume there) |
 | `WEBSCOUT_MCP_TOKEN` | to enable MCP | bearer token every MCP client must send; unset disables `/mcp` |
 | `WEBSCOUT_MCP_MAX_RUNNING` | no | MCP searches allowed at once (default 4) |
-| `JINA_API_KEY` | no | adds Jina's hosted search and reader (metered) |
+| `SERPER_API_KEY` | recommended | enables the Serper (Google results) search lane; without it only DuckDuckGo searches, which currently serves bot checks |
 | `PORT` | no | listening port (default 8080; platforms set it) |
 
 `/api/health` stays open for health checks.
@@ -922,7 +922,7 @@ question* is being asked rather than compromising between them.
 | `--enrich-batch N` | 25 | Override the profile default for entities enriched per round. |
 | `--thinking-control MODE` | `auto` | How to tell the writer endpoint to stop reasoning. `auto` uses the OpenRouter form for `openrouter.ai`, nothing elsewhere. `vllm` sends `chat_template_kwargs.enable_thinking` — measured 2026-09-18: switching this off cut an extraction call from **58.3 s / 7,713 tokens** (23,631 chars of reasoning) to **1.4 s / 48 tokens** with identical records. `effort` sends `reasoning_effort: medium/none`. `openrouter` sends `reasoning.effort/enabled`. `off` sends nothing. Also `$WEBSCOUT_THINKING_CONTROL`. |
 | `--planner-thinking-control MODE` | writer's value | Same options as `--thinking-control`, for the planner transport. Also `$WEBSCOUT_PLANNER_THINKING_CONTROL`. |
-| `--search-engines auto\|ddg\|jina` | `auto` | Which search engines to run. `auto` uses every available lane (DuckDuckGo when obscura is configured, Jina when a key is present). Pin to one engine to compare them on the same mission or to skip a dependency. |
+| `--search-engines auto\|ddg\|serper` | `auto` | Which search engines to run. `auto` uses Serper when a key is present, else DuckDuckGo. Pin to one engine to compare them on the same mission or to skip a dependency. |
 | `--no-search-cache` | off | Do not read or write the on-disk search cache. Useful when the cached results may be stale for time-sensitive queries. |
 | `--search-cache-ttl SECONDS` | 21600 | How long a cached search response stays usable. Defaults to 6 hours. Also `$WEBSCOUT_SEARCH_CACHE_TTL`. |
 | `--url URL` (repeatable) | off | Read this URL directly instead of searching. On an answer mission the given pages are the whole evidence base (still injection-screened — a page you name gets no exemption); on a harvest they are depth-1 seeds beside the search. |
@@ -1167,9 +1167,8 @@ uses that plain form specifically so compose can read it.
 
 ### Obscura and search lanes
 
-The API container does **not** ship obscura.  Without it only the Jina search
-lane is active, which requires `JINA_API_KEY` to be set.  The DuckDuckGo lane
-uses obscura and is therefore unavailable unless a host obscura is mounted.
+The Serper search lane needs only `SERPER_API_KEY`.  The DuckDuckGo lane and all
+page fetching use obscura, which must be on `PATH` (the image ships it).
 
 To supply a host obscura, mount the directory containing the `obscura` and
 `obscura-worker` binaries onto `/opt/obscura` inside the container.  The image
@@ -1183,7 +1182,7 @@ volumes:
 
 ### Search cache
 
-A named Docker volume (`search_cache`) persists the 6-hour DuckDuckGo/Jina
+A named Docker volume (`search_cache`) persists the 6-hour DuckDuckGo/Serper
 result cache across container restarts, so repeated or similar queries do not
 hammer the search engines.
 
@@ -1379,14 +1378,16 @@ and makes the artifact itself the secret.
 | Flag | Environment | Required |
 |---|---|---|
 | `--typesafe-key` | `TYPESAFE_API_KEY` | yes |
-| `--typesafe-endpoint` | `TYPESAFE_ENDPOINT` | no |
+| `--typesafe-endpoint` | `TYPESAFE_ENDPOINT` | no — `https://openrouter.ai/api/alpha/decisions` serves Jev too (ZDR, cost reported, LLM key when no TypeSafe key) |
+| `--judge-model` | `WEBSCOUT_JUDGE_MODEL` | no — `jev-latest` on TypeSafe, `~typesafe/jev-latest` on OpenRouter |
+| `--llm-zdr` | `WEBSCOUT_LLM_ZDR` | no — default `true`: OpenRouter routes only to zero-data-retention endpoints |
 | `--llm-key` | `WEBSCOUT_LLM_API_KEY` | yes |
 | `--llm-endpoint` | `WEBSCOUT_LLM_ENDPOINT` | no |
 | `--llm-model` | `WEBSCOUT_LLM_MODEL` | no |
 | `--planner-model` | `WEBSCOUT_PLANNER_MODEL` | no — routes plan / parse / re-aim / query writing to a separate model |
 | `--planner-endpoint` | `WEBSCOUT_PLANNER_ENDPOINT` | no — separate host for the planner; defaults to the writer's endpoint |
 | `--planner-key` | `WEBSCOUT_PLANNER_KEY` | no — API key for the planner endpoint; defaults to the writer's key |
-| `--jina-key` | `JINA_API_KEY` | no — selects the Jina backend |
+| `--serper-key` | `SERPER_API_KEY` | no — enables the Serper search lane |
 
 Missing required keys fail before any work starts, naming both ways to supply them.
 Non-HTTPS endpoints are rejected unless they are localhost, since credentials ride on
@@ -1429,86 +1430,30 @@ grounding as any HTML. Measured on the same resolution after the fix: all 62
 beneficiaries extracted from the official PDF in one 83-second run, grounding
 0.86–0.99.
 
-## Two fetch backends
+## Fetching
 
-Fetching runs through obscura: plain HTTP first, its browser where a page needs one.
-**Supplying a Jina key adds Jina beside it, not instead of it**: Jina's search engine
-runs alongside DuckDuckGo, and Jina's reader gets one try at any page obscura returned
-missing or blank (under 200 characters). Jina fetches on its own only when obscura is
-not installed. The key used to replace obscura outright; the measurements below are
-why it no longer does — Jina alone came back empty on a bot-protected site obscura
-read, and obscura alone got half the records Jina got from a JavaScript table, so
-neither should run without the other.
-
-|  | obscura (default) | Jina (`--jina-key`) |
-|---|---|---|
-| Runs | locally, as a subprocess | hosted |
-| Rendering cost | your CPU — the largest slice of most runs | theirs |
-| Needs installing | `obscura` + `obscura-worker` on PATH | nothing |
-| Cost | free, unmetered | metered per call |
-| JS-rendered pages | yes | yes |
-| Bot-protected sites | reads them, with `--stealth` | **often blocked** |
-
-### Measured, same queries, both backends
-
-`--quick --max-rounds 1`, one run each:
-
-| Case | Backend | Wall | Browser | Pages | Outcome | Result |
-|---|---|---|---|---|---|---|
-| Simple fact | obscura | 22.6s | 3.9s | 3 | complete | answer |
-| Simple fact | **jina** | **8.8s** | **1.8s** | 3 | complete | answer |
-| Bot-protected site | **obscura** | 12.3s | 6.4s | 3 | **complete** | answer |
-| Bot-protected site | jina | 10.2s | 7.2s | **0** | **empty** | **nothing** |
-| JS table harvest | obscura | 38.8s | 10.3s | 5 | truncated | 18 records |
-| JS table harvest | **jina** | **28.9s** | **4.6s** | 2 | truncated | **36 records** |
-
-Three things worth reading carefully.
-
-**Jina is roughly twice as fast at fetching** when it works — 1.8s against 3.9s, 4.6s
-against 10.3s. Rendering runs on their hardware instead of competing for your cores.
-
-**Jina returns nothing at all on bot-protected sites.** Not slower, not partial:
-0 pages, `empty`, no answer. Obscura read the same company's own leadership page
-without trouble. If your sources push back, this is disqualifying rather than a
-tuning problem.
-
-**Jina found twice the records from fewer pages** on the JS-rendered register — 36
-from 2 pages against 18 from 5. Its markdown is far more compact (8 chunks against
-30), so much more of the table survives the per-page chunk cap. But grounding
-confidence was *lower*: mean 0.80, min 0.65, against obscura's 0.93 and 0.89. Jina's
-markdown conversion reformats table cells, which makes Jev's "is this value written
-here, character for character" check harder to satisfy. More rows, each slightly less
-certain.
-
-Caveat: these are single runs against live services, and variance is real — the LLM
-column swung 16.0s to 3.5s between two runs of the *same* query. Treat the browser
-column and the outcomes as signal, the totals as indicative.
-
-Both backends sit behind the same plain-HTTP pre-filter, so a page that needs no
-JavaScript costs neither of them anything.
+Pages are fetched through obscura: plain HTTP first, its browser where a page
+needs one. It must be installed (`obscura` and `obscura-worker` on PATH, or
+`--obscura-bin`); a missing obscura is a startup error. The hosted reader fallback was
+removed (2026-12-11): it returned nothing on bot-protected sites obscura reads.
 
 ### Search lanes
 
-Fetching and searching are separate concerns. The fetch backend (obscura or Jina)
-reads pages; search lanes query search engines. Several lanes run concurrently —
-currently DuckDuckGo and Jina — and their results are merged by URL before any
-Jev triage runs. One slow or failing lane never discards another's results: each
-lane has a 20 s deadline of its own, inside whatever overall budget the run imposes.
+Fetching and searching are separate concerns. Obscura reads pages; search lanes
+query search engines. Lanes run concurrently — Serper and DuckDuckGo — and their
+results are merged by URL before any Jev triage runs. One slow or failing lane
+never discards another's results: each has a 20 s deadline of its own.
 
-Measured 2026-09-18: `html.duckduckgo.com` returns 10 clean results per query.
-`www.bing.com` returns 10 nodes whose content is unrelated to the query (French
-microphone tutorials for a Decidim query) behind `bing.com/ck/a?` redirects.
-Brave, Mojeek, Startpage and Ecosia return interstitials or near-empty bodies
-(438–4,086 characters, zero result selectors). So only DuckDuckGo and Jina are
-lanes today. Adding a third engine when one becomes usable is a `LaneEngine`
-variant, not a refactor.
+Measured 2026-12-11: DuckDuckGo, Google, Startpage, Mojeek and Ecosia serve
+captchas to scraped traffic and Bing returns degraded results, so the primary
+lane is Serper's API (`POST https://google.serper.dev/search`, Google results,
+`SERPER_API_KEY`). The DuckDuckGo lane stays as a free second opinion and simply
+returns nothing while blocked. Adding an engine is a `LaneEngine` variant.
 
-Previously a Jina key silently disabled DuckDuckGo: one enum chose both the
-fetcher and the searcher. Fetching and searching are now separate, so supplying
-a Jina key gives you Jina's reader *and* both engines' search results.
-
-`--search-engines auto|ddg|jina` — `auto` (default) runs every lane that is
-available; pin to one engine to compare them on the same mission.
+`--search-engines auto|ddg|serper` — `auto` (default) uses Serper when a key is
+present and DuckDuckGo otherwise. A batch waits for its slowest lane, so the
+blocked DDG lane used to cost every search its full 20 s deadline (measured
+2026-12-11: 21 of a 24 s answer run); pin `ddg` to try it anyway.
 
 ### Merging and agreement
 

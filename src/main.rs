@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use crate::browser::{Fetcher, Jina, Obscura};
+use crate::browser::{Backend, Fetcher, Obscura, Serper};
 use crate::config::Tunables;
 use crate::config::{Credentials, SearchEngines, Sources};
 use crate::llm::{Llm, ThinkingControl};
@@ -231,7 +231,6 @@ struct Cli {
     /// page yield and timing were the same within noise. It is the default because
     /// reading sites that push back is the reason to choose obscura over a hosted
     /// reader at all, and paying nothing for better odds there is the right trade.
-    /// Ignored when fetching through Jina.
     #[arg(long)]
     no_stealth: bool,
 
@@ -247,9 +246,16 @@ struct Cli {
     #[arg(long, value_name = "KEY")]
     typesafe_key: Option<String>,
 
-    /// TypeSafe endpoint. Falls back to $TYPESAFE_ENDPOINT.
+    /// TypeSafe endpoint. Falls back to $TYPESAFE_ENDPOINT. OpenRouter's
+    /// Decisions API (https://openrouter.ai/api/alpha/decisions) also works,
+    /// billed to the LLM key when no TypeSafe key is set.
     #[arg(long, value_name = "URL")]
     typesafe_endpoint: Option<String>,
+
+    /// Decision model for every judgment. Falls back to $WEBSCOUT_JUDGE_MODEL,
+    /// then `jev-latest` (TypeSafe) or `~typesafe/jev-latest` (OpenRouter).
+    #[arg(long, value_name = "MODEL")]
+    judge_model: Option<String>,
 
     /// Generative model API key. Falls back to $WEBSCOUT_LLM_API_KEY.
     #[arg(long, value_name = "KEY")]
@@ -316,13 +322,16 @@ struct Cli {
     #[arg(long, env = "WEBSCOUT_PLANNER_THINKING_CONTROL")]
     planner_thinking_control: Option<ThinkingControl>,
 
-    /// Jina API key. Falls back to $JINA_API_KEY.
+    /// Serper API key (Google results). Falls back to $SERPER_API_KEY.
     ///
-    /// Supplying one adds Jina's search engine beside DuckDuckGo and Jina's reader
-    /// as the fallback for pages obscura returns missing or blank. obscura stays
-    /// the primary fetcher; Jina fetches alone only when obscura is not installed.
+    /// Supplying one adds the Serper search lane beside DuckDuckGo.
     #[arg(long, value_name = "KEY")]
-    jina_key: Option<String>,
+    serper_key: Option<String>,
+
+    /// Send OpenRouter calls only to zero-data-retention endpoints.
+    /// Falls back to $WEBSCOUT_LLM_ZDR; on by default.
+    #[arg(long, env = "WEBSCOUT_LLM_ZDR", value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
+    llm_zdr: bool,
 
     /// Turn off link-following (Package B).
     ///
@@ -383,15 +392,13 @@ struct Cli {
 
     /// Which search engines to use.
     ///
-    /// `auto` (default) runs every lane that is available: DuckDuckGo
-    /// whenever obscura is configured, Jina whenever a Jina key is present.
-    /// Two engines agreeing on a URL is a free prior that costs no Jev
-    /// tokens. Pin this to one engine to compare them on the same mission.
+    /// `auto` (default) uses Serper when a Serper key is present, else
+    /// DuckDuckGo through obscura. Pin one engine to compare them on the
+    /// same mission.
     ///
-    /// Measured 2026-09-18: these are the only two engines that return usable
-    /// results. Bing scraped through obscura returns unrelated content behind
-    /// `bing.com/ck/a?` redirects, and Brave, Mojeek, Startpage and Ecosia all
-    /// return interstitials or near-empty bodies.
+    /// Measured 2026-12-11: DuckDuckGo, Google, Startpage, Mojeek and Ecosia
+    /// serve captchas to scraped traffic and Bing returns degraded results,
+    /// so Serper's API is the primary engine.
     #[arg(
         long,
         value_enum,
@@ -550,6 +557,7 @@ async fn run(cli: Cli) -> Result<i32> {
     let creds = Credentials::resolve(&Sources {
         typesafe_key: cli.typesafe_key.as_deref(),
         typesafe_endpoint: cli.typesafe_endpoint.as_deref(),
+        judge_model: cli.judge_model.as_deref(),
         llm_key: cli.llm_key.as_deref(),
         llm_endpoint: cli.llm_endpoint.as_deref(),
         llm_model: cli.llm_model.as_deref(),
@@ -557,46 +565,26 @@ async fn run(cli: Cli) -> Result<i32> {
         extract_model: cli.extract_model.as_deref(),
         planner_endpoint: cli.planner_endpoint.as_deref(),
         planner_key: cli.planner_key.as_deref(),
-        jina_key: cli.jina_key.as_deref(),
+        serper_key: cli.serper_key.as_deref(),
+        llm_zdr: Some(cli.llm_zdr),
     })?;
 
-    // Fetching and searching are separate decisions. A Jina key adds a search
-    // lane and a fallback reader; it never replaces obscura or DuckDuckGo
-    // (see `api::select_backend`).
-    let jina = match creds.jina_key.clone() {
-        Some(key) => Some(Jina::new(key, cli.fetch_concurrency, tune.page_timeout)?),
+    // Searching and fetching are separate: a Serper key adds a search lane and
+    // never replaces obscura, which fetches pages and drives the DuckDuckGo lane.
+    let serper = match creds.serper_key.clone() {
+        Some(key) => Some(Serper::new(key)?),
         None => None,
     };
-
-    // Obscura is the primary fetcher whenever it is installed (with a Jina
-    // key, Jina's reader becomes its fallback) and it drives the DuckDuckGo
-    // lane. It is fatal to lack only when there is no Jina key to fall back
-    // on.
     let obscura = {
-        match Obscura::detect(&cli.obscura_bin, cli.fetch_concurrency, tune.page_timeout) {
-            Ok(mut o) => {
-                o.stealth = !cli.no_stealth;
-                o.obey_robots = cli.obey_robots;
-                Some(o)
-            }
-            // Fatal only when there is no other way to work.
-            Err(e) if jina.is_none() => return Err(e),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "obscura is unavailable; fetching through Jina alone and the DuckDuckGo lane is off"
-                );
-                None
-            }
-        }
+        let mut o = Obscura::detect(&cli.obscura_bin, cli.fetch_concurrency, tune.page_timeout)?;
+        o.stealth = !cli.no_stealth;
+        o.obey_robots = cli.obey_robots;
+        o
     };
 
-    let (backend, fallback) = api::select_backend(obscura.as_ref(), jina.as_ref())?;
-    tracing::info!(
-        backend = backend.name(),
-        jina_fallback = fallback.is_some(),
-        "fetching pages"
-    );
+    let backend = Backend::Obscura(obscura.clone());
+    tracing::info!(backend = backend.name(), "fetching pages");
+    let obscura = Some(obscura);
 
     // Search lanes: every available one by default, or the single engine the
     // caller pinned for a like-for-like comparison. Shared with the API server so
@@ -604,7 +592,7 @@ async fn run(cli: Cli) -> Result<i32> {
     let lanes = api::select_lanes(
         cli.search_engines,
         obscura.as_ref(),
-        jina.as_ref(),
+        serper.as_ref(),
         tune.search_lane_timeout,
     )?;
     tracing::info!(
@@ -620,7 +608,6 @@ async fn run(cli: Cli) -> Result<i32> {
         let state = api::AppState::new(
             creds,
             obscura,
-            jina,
             cli.search_engines,
             cli.thinking_control,
             cli.planner_thinking_control.unwrap_or(cli.thinking_control),
@@ -661,7 +648,9 @@ async fn run(cli: Cli) -> Result<i32> {
         creds.typesafe_key.clone(),
         tune.max_retries,
         tune.http_timeout,
-    )?;
+    )?
+    .with_model(creds.judge_model.clone())
+    .with_zdr(creds.llm_zdr);
     let planner_tc = cli.planner_thinking_control.unwrap_or(cli.thinking_control);
 
     let llm = Llm::new(
@@ -671,7 +660,8 @@ async fn run(cli: Cli) -> Result<i32> {
         tune.max_retries,
         tune.http_timeout,
         cli.thinking_control,
-    )?;
+    )?
+    .with_zdr(creds.llm_zdr);
     let extractor = Llm::new(
         creds.llm_endpoint.clone(),
         creds.llm_key.clone(),
@@ -679,7 +669,8 @@ async fn run(cli: Cli) -> Result<i32> {
         tune.max_retries,
         tune.http_timeout,
         cli.thinking_control,
-    )?;
+    )?
+    .with_zdr(creds.llm_zdr);
     tracing::debug!(extract_model = %creds.extract_model, "extraction model");
     let planner = Llm::new(
         creds.planner_endpoint.clone(),
@@ -688,7 +679,8 @@ async fn run(cli: Cli) -> Result<i32> {
         tune.max_retries,
         tune.http_timeout,
         planner_tc,
-    )?;
+    )?
+    .with_zdr(creds.llm_zdr);
     tracing::debug!(
         planner_model = %creds.planner_model,
         planner_endpoint = %creds.planner_endpoint,
@@ -697,7 +689,6 @@ async fn run(cli: Cli) -> Result<i32> {
 
     let fetcher = Fetcher::new(backend, std::time::Duration::from_secs(20))?
         .with_lanes(lanes)
-        .with_fallback(fallback)
         .with_search_cache(search_cache);
     // Fail before a single token is spent: a mistyped `--url` that silently
     // dropped would answer a slightly different question than the one asked.

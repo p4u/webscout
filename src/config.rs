@@ -12,14 +12,23 @@ use std::time::Duration;
 
 pub const DEFAULT_TYPESAFE_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
 pub const TYPESAFE_MODEL: &str = "jev-latest";
+/// Jev's slug on OpenRouter's Decisions API (`/api/alpha/decisions`).
+pub const OPENROUTER_JUDGE_MODEL: &str = "~typesafe/jev-latest";
 pub const DEFAULT_LLM_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
-pub const DEFAULT_LLM_MODEL: &str = "google/gemma-4-31b-it";
+/// Default model per slot, chosen on OpenRouter with ZDR (2026-12-11): the
+/// writer gave the most complete multi-part answers, the extractor the most
+/// complete rows, and the planner was kept for lack of a better-measured one.
+pub const DEFAULT_LLM_MODEL: &str = "openai/gpt-6-luna";
+pub const DEFAULT_EXTRACT_MODEL: &str = "google/gemini-3.1-flash-lite";
+pub const DEFAULT_PLANNER_MODEL: &str = "qwen/qwen3.8-27b";
 
 /// Where each credential and endpoint may come from, flags first.
 #[derive(Default)]
 pub struct Sources<'a> {
     pub typesafe_key: Option<&'a str>,
     pub typesafe_endpoint: Option<&'a str>,
+    /// Decision model the judge endpoint is asked for.
+    pub judge_model: Option<&'a str>,
     pub llm_key: Option<&'a str>,
     pub llm_endpoint: Option<&'a str>,
     pub llm_model: Option<&'a str>,
@@ -37,7 +46,9 @@ pub struct Sources<'a> {
     pub planner_endpoint: Option<&'a str>,
     /// API key for the planner endpoint. Defaults to `llm_key` when unset.
     pub planner_key: Option<&'a str>,
-    pub jina_key: Option<&'a str>,
+    pub serper_key: Option<&'a str>,
+    /// Route OpenRouter calls to zero-data-retention endpoints; on when unset.
+    pub llm_zdr: Option<bool>,
 }
 
 /// Resolved credentials and endpoints for one run.
@@ -45,6 +56,9 @@ pub struct Sources<'a> {
 pub struct Credentials {
     pub typesafe_key: String,
     pub typesafe_endpoint: String,
+    /// Decision model for every judgment: `jev-latest` on TypeSafe, an
+    /// OpenRouter slug (`~typesafe/jev-latest`, …) on its Decisions API.
+    pub judge_model: String,
     pub llm_key: String,
     pub llm_endpoint: String,
     pub llm_model: String,
@@ -57,8 +71,10 @@ pub struct Credentials {
     pub planner_endpoint: String,
     /// API key for the planner endpoint; defaults to `llm_key`.
     pub planner_key: String,
-    /// Present only when supplied. Its presence is what selects the Jina backend.
-    pub jina_key: Option<String>,
+    /// Present only when supplied; its presence enables the Serper search lane.
+    pub serper_key: Option<String>,
+    /// Route OpenRouter calls to zero-data-retention endpoints only.
+    pub llm_zdr: bool,
 }
 
 /// A configured value without surrounding whitespace or one matching pair of
@@ -94,13 +110,30 @@ impl Credentials {
     /// names both ways of supplying them. Discovering a missing key on the first API
     /// call means the failure arrives after a search has already run.
     pub fn resolve(s: &Sources<'_>) -> Result<Self> {
-        let typesafe_key = pick(s.typesafe_key, "TYPESAFE_API_KEY").ok_or_else(|| {
-            anyhow::anyhow!(
-                "no TypeSafe API key. Pass --typesafe-key or set TYPESAFE_API_KEY. \
-                 Keys are never compiled in; get one at \
-                 https://console.typesafe.ai/settings/keys"
-            )
-        })?;
+        let typesafe_endpoint = pick(s.typesafe_endpoint, "TYPESAFE_ENDPOINT")
+            .unwrap_or_else(|| DEFAULT_TYPESAFE_ENDPOINT.to_string());
+        let judge_on_openrouter = crate::llm::is_openrouter(&typesafe_endpoint);
+        // On OpenRouter's Decisions API the judge bills to the OpenRouter key.
+        let typesafe_key = pick(s.typesafe_key, "TYPESAFE_API_KEY")
+            .or_else(|| {
+                judge_on_openrouter
+                    .then(|| pick(s.llm_key, "WEBSCOUT_LLM_API_KEY"))
+                    .flatten()
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no TypeSafe API key. Pass --typesafe-key or set TYPESAFE_API_KEY. \
+                     Keys are never compiled in; get one at \
+                     https://console.typesafe.ai/settings/keys"
+                )
+            })?;
+        let judge_model = pick(s.judge_model, "WEBSCOUT_JUDGE_MODEL").unwrap_or_else(|| {
+            if judge_on_openrouter {
+                OPENROUTER_JUDGE_MODEL.to_string()
+            } else {
+                TYPESAFE_MODEL.to_string()
+            }
+        });
 
         let llm_key = pick(s.llm_key, "WEBSCOUT_LLM_API_KEY").ok_or_else(|| {
             anyhow::anyhow!(
@@ -110,12 +143,17 @@ impl Credentials {
             )
         })?;
 
-        let llm_model = pick(s.llm_model, "WEBSCOUT_LLM_MODEL")
-            .unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string());
-        let planner_model =
-            pick(s.planner_model, "WEBSCOUT_PLANNER_MODEL").unwrap_or_else(|| llm_model.clone());
-        let extract_model =
-            pick(s.extract_model, "WEBSCOUT_EXTRACT_MODEL").unwrap_or_else(|| llm_model.clone());
+        // A writer named by the caller also fills the unset slots, so a
+        // self-hosted server is never sent an OpenRouter slug; the per-slot
+        // defaults apply only when no writer was named.
+        let named_writer = pick(s.llm_model, "WEBSCOUT_LLM_MODEL");
+        let slot_default =
+            |default: &str| named_writer.clone().unwrap_or_else(|| default.to_string());
+        let llm_model = slot_default(DEFAULT_LLM_MODEL);
+        let planner_model = pick(s.planner_model, "WEBSCOUT_PLANNER_MODEL")
+            .unwrap_or_else(|| slot_default(DEFAULT_PLANNER_MODEL));
+        let extract_model = pick(s.extract_model, "WEBSCOUT_EXTRACT_MODEL")
+            .unwrap_or_else(|| slot_default(DEFAULT_EXTRACT_MODEL));
 
         let llm_endpoint = pick(s.llm_endpoint, "WEBSCOUT_LLM_ENDPOINT")
             .unwrap_or_else(|| DEFAULT_LLM_ENDPOINT.to_string());
@@ -130,8 +168,8 @@ impl Credentials {
 
         let creds = Self {
             typesafe_key,
-            typesafe_endpoint: pick(s.typesafe_endpoint, "TYPESAFE_ENDPOINT")
-                .unwrap_or_else(|| DEFAULT_TYPESAFE_ENDPOINT.to_string()),
+            typesafe_endpoint,
+            judge_model,
             llm_key,
             llm_endpoint,
             llm_model,
@@ -139,7 +177,8 @@ impl Credentials {
             extract_model,
             planner_endpoint,
             planner_key,
-            jina_key: pick(s.jina_key, "JINA_API_KEY"),
+            serper_key: pick(s.serper_key, "SERPER_API_KEY"),
+            llm_zdr: s.llm_zdr.unwrap_or(true),
         };
 
         validate_endpoint("--typesafe-endpoint", &creds.typesafe_endpoint)?;
@@ -363,8 +402,8 @@ pub enum SearchEngines {
     Auto,
     /// DuckDuckGo only (needs obscura).
     Ddg,
-    /// Jina only (needs a Jina key).
-    Jina,
+    /// Serper (Google results API) only; needs a Serper key.
+    Serper,
 }
 
 /// Everything that decides how deep the scout digs and where it draws its lines.
