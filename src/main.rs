@@ -248,7 +248,7 @@ struct Cli {
 
     /// TypeSafe endpoint. Falls back to $TYPESAFE_ENDPOINT. OpenRouter's
     /// Decisions API (https://openrouter.ai/api/alpha/decisions) also works,
-    /// billed to the LLM key when no TypeSafe key is set.
+    /// billed to the LLM key (the TypeSafe key is then unused).
     #[arg(long, value_name = "URL")]
     typesafe_endpoint: Option<String>,
 

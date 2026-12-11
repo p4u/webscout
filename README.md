@@ -1378,7 +1378,7 @@ and makes the artifact itself the secret.
 | Flag | Environment | Required |
 |---|---|---|
 | `--typesafe-key` | `TYPESAFE_API_KEY` | yes |
-| `--typesafe-endpoint` | `TYPESAFE_ENDPOINT` | no — `https://openrouter.ai/api/alpha/decisions` serves Jev too (ZDR, cost reported, LLM key when no TypeSafe key) |
+| `--typesafe-endpoint` | `TYPESAFE_ENDPOINT` | no — `https://openrouter.ai/api/alpha/decisions` serves Jev too (ZDR, cost reported, billed to the LLM key) |
 | `--judge-model` | `WEBSCOUT_JUDGE_MODEL` | no — `jev-latest` on TypeSafe, `~typesafe/jev-latest` on OpenRouter |
 | `--llm-zdr` | `WEBSCOUT_LLM_ZDR` | no — default `true`: OpenRouter routes only to zero-data-retention endpoints |
 | `--llm-key` | `WEBSCOUT_LLM_API_KEY` | yes |

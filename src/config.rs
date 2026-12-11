@@ -113,20 +113,20 @@ impl Credentials {
         let typesafe_endpoint = pick(s.typesafe_endpoint, "TYPESAFE_ENDPOINT")
             .unwrap_or_else(|| DEFAULT_TYPESAFE_ENDPOINT.to_string());
         let judge_on_openrouter = crate::llm::is_openrouter(&typesafe_endpoint);
-        // On OpenRouter's Decisions API the judge bills to the OpenRouter key.
-        let typesafe_key = pick(s.typesafe_key, "TYPESAFE_API_KEY")
-            .or_else(|| {
-                judge_on_openrouter
-                    .then(|| pick(s.llm_key, "WEBSCOUT_LLM_API_KEY"))
-                    .flatten()
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no TypeSafe API key. Pass --typesafe-key or set TYPESAFE_API_KEY. \
+        // On OpenRouter's Decisions API the judge bills to the OpenRouter key; a
+        // TypeSafe key there would be refused, even when one is configured.
+        let typesafe_key = if judge_on_openrouter {
+            pick(s.llm_key, "WEBSCOUT_LLM_API_KEY")
+        } else {
+            pick(s.typesafe_key, "TYPESAFE_API_KEY")
+        }
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no TypeSafe API key. Pass --typesafe-key or set TYPESAFE_API_KEY. \
                      Keys are never compiled in; get one at \
                      https://console.typesafe.ai/settings/keys"
-                )
-            })?;
+            )
+        })?;
         let judge_model = pick(s.judge_model, "WEBSCOUT_JUDGE_MODEL").unwrap_or_else(|| {
             if judge_on_openrouter {
                 OPENROUTER_JUDGE_MODEL.to_string()
