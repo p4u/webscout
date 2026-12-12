@@ -262,7 +262,7 @@ fn restore_provenance_fields(report: &mut ScoutReport, prov: &[(String, String, 
 /// received an email, and the run ended with 1 complete record in 133
 /// minutes.
 fn enrich_order(mission: &Mission, store: &BTreeMap<String, Record>) -> Vec<String> {
-    let mut ordered: Vec<(String, bool, usize, f64)> = store
+    let mut ordered: Vec<(String, bool, usize, usize, f64)> = store
         .iter()
         .map(|(k, r)| {
             let missing = mission
@@ -270,15 +270,28 @@ fn enrich_order(mission: &Mission, store: &BTreeMap<String, Record>) -> Vec<Stri
                 .iter()
                 .filter(|f| r.get(f).trim().is_empty())
                 .count();
-            (k.clone(), type_supported(mission, r), missing, r.grounding)
+            let met = r
+                .constraint_status
+                .iter()
+                .filter(|v| criterion_met(Some(v)))
+                .count();
+            (
+                k.clone(),
+                type_supported(mission, r),
+                met,
+                missing,
+                r.grounding,
+            )
         })
         .collect();
-    // Rows of the requested type first: wrong-type rows two fields short
-    // captured the queue (2026-12-12, CRM -11).
+    // Rows of the requested type first, then those meeting the most
+    // criteria: wrong-type rows two fields short captured the queue
+    // (2026-12-12, CRM -11).
     ordered.sort_by(|a, b| {
         b.1.cmp(&a.1)
-            .then(a.2.cmp(&b.2))
-            .then(b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
+            .then(b.2.cmp(&a.2))
+            .then(a.3.cmp(&b.3))
+            .then(b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal))
     });
     ordered.into_iter().map(|(k, ..)| k).collect()
 }
@@ -724,43 +737,11 @@ fn count_pairs_below(
 ) -> usize {
     store
         .iter()
-        .filter(|(_, rec)| {
-            rec.fields
-                .get(&mission.entity_field)
-                .is_some_and(|v| !v.trim().is_empty())
-        })
         .map(|(key, rec)| {
             mission
                 .fields
                 .iter()
-                .filter(|f| {
-                    is_value_field(mission, f)
-                        && rec.fields.get(*f).is_none_or(|v| v.trim().is_empty())
-                        && attempts
-                            .get(&(key.clone(), (*f).clone()))
-                            .copied()
-                            .unwrap_or(0)
-                            < cap
-                        // A referential determination is only workable while
-                        // its referent is (or can still become) known: an
-                        // empty, attempt-capped referent would strand the
-                        // dependent pair eligible forever and the round loop
-                        // would spin.
-                        && match templates.get(*f).map(|t| &t.ask) {
-                            Some(FieldAsk::Determination {
-                                subject_field: Some(sf),
-                                ..
-                            }) => {
-                                rec.fields.get(sf).is_some_and(|v| !v.trim().is_empty())
-                                    || attempts
-                                        .get(&(key.clone(), sf.clone()))
-                                        .copied()
-                                        .unwrap_or(0)
-                                        < cap
-                            }
-                            _ => true,
-                        }
-                })
+                .filter(|f| pair_eligible(mission, rec, key, f, attempts, templates, cap))
                 .count()
         })
         .sum()
@@ -1184,6 +1165,221 @@ fn recheck_questions(
     (questions, owners)
 }
 
+/// The fields a `decide{i}` may name: the value fields.
+fn decidable_fields(m: &Mission) -> Vec<String> {
+    m.fields
+        .iter()
+        .filter(|f| is_value_field(m, f))
+        .cloned()
+        .collect()
+}
+
+/// `decide{i}`: which field's value settles constraint `i`, or `none`.
+fn decide_question(m: &Mission, i: usize) -> Option<Value> {
+    let fields = decidable_fields(m);
+    if fields.is_empty() || m.type_constraint == Some(i) {
+        return None;
+    }
+    let c = m.constraints.get(i)?;
+    let labels: Vec<(String, String)> = fields
+        .iter()
+        .enumerate()
+        .map(|(k, f)| (format!("f{k}"), field_words(f)))
+        .chain(std::iter::once((
+            "none".to_string(),
+            "none of these fields: no single value settles it".to_string(),
+        )))
+        .collect();
+    let opts: Vec<(&str, &str)> = labels
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    Some(choice(
+        &format!(
+            "Which field's value settles whether an item meets this criterion: {}?",
+            c.replace('`', "'")
+        ),
+        &opts,
+    ))
+}
+
+/// Each constraint's deciding field from the `decide{i}` answers; a missing
+/// or failed answer is `None`.
+fn read_deciding_fields(m: &Mission, a: Option<&Answers>) -> Vec<Option<String>> {
+    let fields = decidable_fields(m);
+    (0..m.constraints.len())
+        .map(|i| {
+            let a = a?;
+            let id = format!("decide{i}");
+            if !a.is_sane(&id) {
+                return None;
+            }
+            a.choice(&id)
+                .strip_prefix('f')
+                .and_then(|k| k.parse::<usize>().ok())
+                .and_then(|k| fields.get(k).cloned())
+        })
+        .collect()
+}
+
+/// A criterion a row has met (B3 adds labelled estimates).
+fn criterion_met(v: Option<&ConstraintVerdict>) -> bool {
+    v.is_some_and(|v| v.is_satisfied())
+}
+
+/// The deciding fields of the row's unmet hard criteria (unlistable, with a
+/// deciding field), and the row's homepage field: the only fields worth
+/// buying until a criterion is met. `None`: no gate on this row.
+fn gated_fields(m: &Mission, r: &Record) -> Option<Vec<String>> {
+    let mut deciding: Vec<String> = Vec::new();
+    for (i, f) in m.deciding_field.iter().enumerate() {
+        let Some(f) = f else { continue };
+        if m.unlistable_constraints.get(i) == Some(&true)
+            && !criterion_met(r.constraint_status.get(i))
+            && !deciding.contains(f)
+        {
+            deciding.push(f.clone());
+        }
+    }
+    if deciding.is_empty() {
+        return None;
+    }
+    // The own-site read needs the homepage (`record_homepage`'s field).
+    if let Some(home) = m.fields.iter().find(|f| {
+        is_value_field(m, f) && matches!(cands::kind_for_field(f), Some(cands::Kind::Url))
+    }) && !deciding.contains(home)
+    {
+        deciding.insert(0, home.clone());
+    }
+    Some(deciding)
+}
+
+/// A row's fields in the order enrichment tries them: under a gate, the
+/// homepage, then the deciding fields; then the rest.
+fn pair_field_order(m: &Mission, r: &Record) -> Vec<String> {
+    let mut out = gated_fields(m, r).unwrap_or_default();
+    for f in &m.fields {
+        if !out.contains(f) {
+            out.push(f.clone());
+        }
+    }
+    out
+}
+
+/// Whether (row, field) is work enrichment would pick, the one predicate for
+/// `enrich_round` and its counts: an empty value field under `cap` attempts,
+/// its referent workable, allowed by the row's gate (`gated_fields`).
+fn pair_eligible(
+    m: &Mission,
+    rec: &Record,
+    key: &str,
+    field: &str,
+    attempts: &HashMap<(String, String), u8>,
+    templates: &HashMap<String, EnrichTemplates>,
+    cap: u8,
+) -> bool {
+    let tried = |f: &str| {
+        attempts
+            .get(&(key.to_string(), f.to_string()))
+            .copied()
+            .unwrap_or(0)
+    };
+    let filled = |f: &str| rec.fields.get(f).is_some_and(|v| !v.trim().is_empty());
+    filled(&m.entity_field)
+        && is_value_field(m, field)
+        && !filled(field)
+        && tried(field) < cap
+        // A referential determination is only workable while its referent is
+        // (or can still become) known: an empty, attempt-capped referent
+        // would strand the dependent pair eligible forever.
+        && match templates.get(field).map(|t| &t.ask) {
+            Some(FieldAsk::Determination {
+                subject_field: Some(sf),
+                ..
+            }) => filled(sf) || tried(sf) < cap,
+            _ => true,
+        }
+        && gated_fields(m, rec).is_none_or(|g| g.iter().any(|f| f == field))
+}
+
+/// Query candidates from a criterion's own words, for its deciding field:
+/// "{entity} elections Junta de Govern 2027" and the same without the year.
+fn criterion_query_candidates(entity: &str, constraint: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "will", "hold", "holds", "held", "to", "their", "its", "the", "a", "an", "in", "on", "of",
+        "for", "by", "that", "which", "is", "are", "be", "been", "have", "has", "had", "with",
+    ];
+    let who = searchable_entity(entity);
+    let words: Vec<&str> = constraint
+        .split_whitespace()
+        .filter(|w| !STOP.contains(&w.to_lowercase().as_str()))
+        .collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let year = |w: &&str| {
+        let d: String = w.chars().filter(char::is_ascii_digit).collect();
+        d.len() == 4 && (d.starts_with("19") || d.starts_with("20"))
+    };
+    let all = format!("{who} {}", words.join(" "));
+    let no_year: Vec<&str> = words.iter().filter(|w| !year(w)).copied().collect();
+    let mut out = vec![all];
+    if no_year.len() < words.len() && !no_year.is_empty() {
+        out.push(format!("{who} {}", no_year.join(" ")));
+    }
+    out
+}
+
+/// Of the rows whose re-check failed, those with a deciding field filled
+/// and its criterion still unresolved: asked again next round.
+fn recheck_retry_rows(
+    m: &Mission,
+    store: &BTreeMap<String, Record>,
+    failed: &[String],
+) -> Vec<String> {
+    failed
+        .iter()
+        .filter(|k| {
+            store.get(*k).is_some_and(|r| {
+                m.deciding_field.iter().enumerate().any(|(i, f)| {
+                    f.as_deref().is_some_and(|f| !r.get(f).trim().is_empty())
+                        && matches!(
+                            r.constraint_status.get(i),
+                            None | Some(
+                                ConstraintVerdict::Unchecked
+                                    | ConstraintVerdict::NotAddressed
+                                    | ConstraintVerdict::Ambiguous
+                                    | ConstraintVerdict::Mixed
+                            )
+                        )
+                })
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// The unmet hard criteria of the row that `field` decides.
+fn deciding_criteria(m: &Mission, r: &Record, field: &str) -> Vec<String> {
+    m.deciding_field
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| {
+            f.as_deref() == Some(field)
+                && m.unlistable_constraints.get(*i) == Some(&true)
+                && !criterion_met(r.constraint_status.get(*i))
+        })
+        .filter_map(|(i, _)| m.constraints.get(i).cloned())
+        .collect()
+}
+
+/// A search batch with nothing back from any lane: every query came back
+/// empty (two or more of them, as throttling looks), or every lane lost
+/// its batch to the deadline.
+fn starved_batch(queries: usize, hits: usize, lane_failures: usize, lanes: usize) -> bool {
+    (queries >= 2 && hits == 0) || (lanes > 0 && lane_failures >= lanes)
+}
+
 /// The verdicts exclude the row on its type.
 fn type_contradicted(m: &Mission, status: &[ConstraintVerdict]) -> bool {
     m.type_constraint
@@ -1244,6 +1440,13 @@ fn listability_questions(m: &Mission) -> (Value, serde_json::Map<String, Value>,
                 "Listings do not state this per item; it must be read from each entity's own page.",
             ),
         ));
+    }
+    // The field whose value settles each criterion, for criterion-first
+    // enrichment; read only for constraints judged unlistable.
+    for i in 0..m.constraints.len() {
+        if let Some(q) = decide_question(m, i) {
+            pairs.push((format!("decide{i}"), q));
+        }
     }
     // A constraint the anchor token rule would treat as naming the set gets
     // the judge's reading too: is it a published set with its own list?
@@ -8286,6 +8489,7 @@ impl Scout {
             ranked_by_importance: false,
             term_question: false,
             type_constraint: None,
+            deciding_field: Vec::new(),
             pinned_fields: Vec::new(),
         };
 
@@ -8500,6 +8704,7 @@ impl Scout {
                 m.unlistable_constraints = (0..m.constraints.len())
                     .map(|i| a.noul_or(&format!("l{i}"), 1.0) < 0.5)
                     .collect();
+                m.deciding_field = read_deciding_fields(m, Some(&a));
                 m.set_defining = (0..m.constraints.len())
                     .map(|i| {
                         let id = format!("s{i}");
@@ -8743,6 +8948,7 @@ impl Scout {
             ranked_by_importance: false,
             term_question: false,
             type_constraint: None,
+            deciding_field: Vec::new(),
             pinned_fields: Vec::new(),
         };
         let new_mission = carried_from_first_parse(new_mission, prev);
@@ -8828,6 +9034,8 @@ impl Scout {
         // platform provider"). And (entity_key, field) → attempts counter so
         // the loop can skip pairs whose second try also failed.
         let mut enrich_attempts: HashMap<(String, String), u8> = HashMap::new();
+        // Rows whose re-check batch failed with their deciding fact filled.
+        let mut recheck_retry: Vec<String> = Vec::new();
 
         // G1: pre-computed queue of research-plan queries. Built once via one
         // structured LLM call at the top of a harvest, drawn from each round
@@ -9534,11 +9742,20 @@ impl Scout {
                 // listing page wrongly vouched for. Runs before the second
                 // merge so a refuted record cannot absorb another row on its
                 // way out. See `recheck_constraints_after_enrich`.
-                if enriched_this_round > 0 {
-                    let excluded = self
+                // Rows a failed batch left unchecked ride along, so a lost
+                // batch cannot park a row until the final re-check.
+                let mut touched = touched;
+                for k in std::mem::take(&mut recheck_retry) {
+                    if !touched.contains(&k) {
+                        touched.push(k);
+                    }
+                }
+                if enriched_this_round > 0 || !touched.is_empty() {
+                    let (excluded, failed) = self
                         .recheck_constraints_after_enrich(mission, &mut store, &touched)
                         .await;
                     report.stats.excluded_contradicted += excluded;
+                    recheck_retry = recheck_retry_rows(mission, &store, &failed);
                 }
                 self.emit_progress(
                     "enrich",
@@ -9938,7 +10155,7 @@ impl Scout {
                 .map(|(k, _)| k.clone())
                 .collect();
             if !pending.is_empty() {
-                let excluded = self
+                let (excluded, _) = self
                     .timed(
                         "8b final constraint re-check",
                         self.recheck_constraints_after_enrich(mission, &mut store, &pending),
@@ -15453,39 +15670,47 @@ impl Scout {
         attempts: &HashMap<(String, String), u8>,
     ) -> Vec<(usize, Vec<String>)> {
         use futures::stream::{self, StreamExt};
-        let mut jobs: Vec<(usize, String)> = Vec::new();
+        // (pair, homepage, criteria the field decides)
+        let mut jobs: Vec<(usize, String, Vec<String>)> = Vec::new();
         for (pi, (key, field, kind, _, _)) in pairs.iter().enumerate() {
             if kind.is_some() || jobs.len() >= OWN_SITE_PAIRS_PER_ROUND {
                 continue;
             }
+            let Some(rec) = store.get(key) else { continue };
+            let criteria = deciding_criteria(mission, rec, field);
             // Search first: the own site is read for a pair whose first,
             // search-only attempt came back empty. Offered to every pair it
             // doubled a list run's spend (807 Jev and 466 LLM requests
-            // against 292 and 174, measured 2026-10-01).
-            if attempts
-                .get(&(key.clone(), field.clone()))
-                .copied()
-                .unwrap_or(0)
-                == 0
+            // against 292 and 174, measured 2026-10-01). A deciding field
+            // goes to the site at once: its "Junta de Govern 2023-2027"
+            // page is one link from the homepage.
+            if criteria.is_empty()
+                && attempts
+                    .get(&(key.clone(), field.clone()))
+                    .copied()
+                    .unwrap_or(0)
+                    == 0
             {
                 continue;
             }
-            if let Some(home) = store.get(key).and_then(|r| record_homepage(r, mission)) {
-                jobs.push((pi, home));
+            if let Some(home) = record_homepage(rec, mission) {
+                jobs.push((pi, home, criteria));
             }
         }
         if jobs.is_empty() {
             return Vec::new();
         }
-        let mut homes: Vec<String> = jobs.iter().map(|(_, h)| h.clone()).collect();
+        let mut homes: Vec<String> = jobs.iter().map(|(_, h, _)| h.clone()).collect();
         homes.sort();
         homes.dedup();
         let pages = self.fetcher.fetch_many(&homes).await;
         let floor = self.t().follow_floor;
         let pages = &pages;
         let out: Vec<(usize, Vec<String>)> = stream::iter(jobs)
-            .map(|(pi, home)| async move {
+            .map(|(pi, home, criteria)| async move {
                 let (_, field, _, entity, _) = &pairs[pi];
+                let mut focus = vec![field.clone()];
+                focus.extend(criteria);
                 let Some(page) = pages
                     .iter()
                     .find(|p| p.requested_url == home || p.url == home)
@@ -15504,7 +15729,7 @@ impl Scout {
                 let mut urls = vec![page.url.clone()];
                 if !cands.is_empty() {
                     let mut scored = self
-                        .score_site_links(mission, entity, &cands, std::slice::from_ref(field))
+                        .score_site_links(mission, entity, &cands, &focus)
                         .await;
                     scored.retain(|(_, sc)| *sc >= floor);
                     scored.sort_by(|a, b| {
@@ -18253,7 +18478,7 @@ impl Scout {
     async fn select_enrich_queries(
         &self,
         pairs: &[(String, String, Option<cands::Kind>, String, String)],
-        candidate_sets: &[[String; 3]],
+        candidate_sets: &[Vec<String>],
         asks: &[FieldAsk],
     ) -> HashMap<usize, usize> {
         use futures::stream::{self, StreamExt};
@@ -18310,16 +18535,22 @@ impl Scout {
                  {shape} \
                  Drops instruction words and phrasing a search engine would treat as keywords."
             );
-            let options: Vec<(&str, &str)> = vec![
-                ("c0", set[0].as_str()),
-                ("c1", set[1].as_str()),
-                ("c2", set[2].as_str()),
-            ];
+            let ids_c: Vec<String> = (0..set.len()).map(|k| format!("c{k}")).collect();
+            let options: Vec<(&str, &str)> = ids_c
+                .iter()
+                .zip(set)
+                .map(|(id, q)| (id.as_str(), q.as_str()))
+                .collect();
             questions.push(choice(&instructions, &options));
+            let cands: serde_json::Map<String, Value> = ids_c
+                .iter()
+                .zip(set)
+                .map(|(id, q)| (id.clone(), json!(q)))
+                .collect();
             entries.push(json!({
                 "entity": entity,
                 "field": field,
-                "candidates": {"c0": set[0], "c1": set[1], "c2": set[2]},
+                "candidates": cands,
             }));
             ids.push(id);
         }
@@ -18369,11 +18600,12 @@ impl Scout {
                 let mut out: Vec<(usize, usize)> = Vec::new();
                 for &i in &batch {
                     let pick = answers.choice(&ids[i]);
-                    let idx = match pick.as_str() {
-                        "c0" => 0,
-                        "c1" => 1,
-                        "c2" => 2,
-                        _ => continue,
+                    let Some(idx) = pick
+                        .strip_prefix('c')
+                        .and_then(|k| k.parse::<usize>().ok())
+                        .filter(|k| *k < candidate_sets[i].len())
+                    else {
+                        continue;
                     };
                     out.push((i, idx));
                 }
@@ -18444,22 +18676,12 @@ impl Scout {
             if entity_value.trim().is_empty() {
                 continue;
             }
-            for f in &mission.fields {
-                if !is_value_field(mission, f) {
-                    continue;
-                }
-                if rec.fields.get(f).is_some_and(|v| !v.trim().is_empty()) {
-                    continue;
-                }
-                // G2: skip pairs that already burned two attempts. Two is
-                // enough to have tried both the primary and alternate
-                // templates; a third round on the same pair returns the same
-                // pages and wastes budget better spent on new entities.
-                let prev = enrich_attempts
-                    .get(&(key.clone(), f.clone()))
-                    .copied()
-                    .unwrap_or(0);
-                if prev >= 2 {
+            // Under a criterion gate, the homepage and the deciding field
+            // come first and nothing else is bought (see `gated_fields`).
+            for f in &pair_field_order(mission, rec) {
+                // G2: two attempts are enough to have tried both the primary
+                // and alternate templates; a third returns the same pages.
+                if !pair_eligible(mission, rec, key, f, enrich_attempts, enrich_templates, 2) {
                     continue;
                 }
                 let kind = cands::kind_for_field(f);
@@ -18513,9 +18735,9 @@ impl Scout {
         // This replaces the attempt-count-driven alternate: `enrich_attempts`
         // still enforces the skip-after-2 rule, but which phrasing to try is
         // no longer a function of how many times the pair already failed.
-        let candidate_sets: Vec<[String; 3]> = pairs
+        let candidate_sets: Vec<Vec<String>> = pairs
             .iter()
-            .map(|(_, field, _, entity, subject)| {
+            .map(|(key, field, _, entity, subject)| {
                 let templates = &enrich_templates[field];
                 // A referential determination searches the subject's pages,
                 // not the entity's.
@@ -18524,7 +18746,21 @@ impl Scout {
                 } else {
                     subject.clone()
                 };
-                enrich_query_candidates(templates, &who, field)
+                let mut set = enrich_query_candidates(templates, &who, field).to_vec();
+                // A deciding field may also be searched in its criterion's
+                // own words.
+                for c in store
+                    .get(key)
+                    .map(|r| deciding_criteria(mission, r, field))
+                    .unwrap_or_default()
+                {
+                    for q in criterion_query_candidates(&who, &c) {
+                        if !set.contains(&q) {
+                            set.push(q);
+                        }
+                    }
+                }
+                set
             })
             .collect();
         // The ask travels with the pair: stated fields extract-and-ground,
@@ -18547,12 +18783,36 @@ impl Scout {
             .collect();
 
         // -- 3. ONE `search_many` for every pair's query.
+        let lane_failures = self.fetcher.lane_failures();
         let searches = self
             .timed(
                 "7b enrich search",
                 self.fetcher.search_many(&queries, per_query),
             )
             .await;
+        let starved = starved_batch(
+            queries.len(),
+            searches.iter().map(|(_, h)| h.len()).sum(),
+            self.fetcher.lane_failures() - lane_failures,
+            self.fetcher.lanes.len(),
+        );
+        // A deciding-field attempt in a starved round does not count: it
+        // would park the whole row on throttling, not on the web.
+        let uncounted: HashSet<(String, String)> = if starved {
+            pairs
+                .iter()
+                .filter(|(key, field, ..)| {
+                    store
+                        .get(key)
+                        .is_some_and(|r| !deciding_criteria(mission, r, field).is_empty())
+                })
+                .map(|(key, field, ..)| (key.clone(), field.clone()))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let counts =
+            |key: &String, field: &String| !uncounted.contains(&(key.clone(), field.clone()));
 
         // -- 4. Flatten hits into (pair_idx, Hit) with a global slot index,
         // then run ONE batched triage where each question names its slot.
@@ -18582,7 +18842,7 @@ impl Scout {
             // Even a zero-hit round counts as an attempt: without bumping
             // enrich_attempts we would re-issue the same failing query next
             // round. queries.len() is what stats.enrich_searches records.
-            for (key, field, _, _, _) in &pairs {
+            for (key, field, _, _, _) in pairs.iter().filter(|p| counts(&p.0, &p.1)) {
                 let e = enrich_attempts
                     .entry((key.clone(), field.clone()))
                     .or_insert(0);
@@ -18821,7 +19081,7 @@ impl Scout {
             }
         }
         if all_urls.is_empty() {
-            for (key, field, _, _, _) in &pairs {
+            for (key, field, _, _, _) in pairs.iter().filter(|p| counts(&p.0, &p.1)) {
                 let e = enrich_attempts
                     .entry((key.clone(), field.clone()))
                     .or_insert(0);
@@ -19514,7 +19774,7 @@ impl Scout {
         // not it succeeded. A successful pair no longer needs enrichment
         // (its field is filled), but marking it also prevents a corner case
         // where a later round could resurrect it after a store merge.
-        for (key, field, _, _, _) in &pairs {
+        for (key, field, _, _, _) in pairs.iter().filter(|p| counts(&p.0, &p.1)) {
             let e = enrich_attempts
                 .entry((key.clone(), field.clone()))
                 .or_insert(0);
@@ -19551,13 +19811,13 @@ impl Scout {
         mission: &Mission,
         store: &mut BTreeMap<String, Record>,
         touched: &[String],
-    ) -> usize {
+    ) -> (usize, Vec<String>) {
         if mission.constraints.is_empty() || touched.is_empty() {
-            return 0;
+            return (0, Vec::new());
         }
         let (questions, owners) = recheck_questions(mission, store, touched);
         if questions.is_empty() {
-            return 0;
+            return (0, Vec::new());
         }
         // Batched: one request used to carry every question, so a large
         // round could fail on size and leave every row as it was, and large
@@ -19590,16 +19850,17 @@ impl Scout {
             }
         }
         let mut excluded_keys: Vec<String> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
         for (id, key, j) in &owners {
             let Some(rec) = store.get_mut(key) else {
                 continue;
             };
-            let Some((sane, choice, p_supports)) = answers.get(id) else {
+            let Some((true, choice, p_supports)) = answers.get(id) else {
+                if !failed.contains(key) {
+                    failed.push(key.clone());
+                }
                 continue;
             };
-            if !sane {
-                continue;
-            }
             let verdict = ConstraintVerdict::from_choice(choice);
             let old = rec
                 .constraint_status
@@ -19626,7 +19887,7 @@ impl Scout {
                 tracing::info!(entity = %key, "excluded: enriched facts contradict a mission constraint");
             }
         }
-        excluded_keys.len()
+        (excluded_keys.len(), failed)
     }
 }
 
@@ -21787,7 +22048,9 @@ mod tests {
             vec!["operates at least two distinct office locations in Spain".to_string()];
         let (state, qs, core) = listability_questions(&m);
         assert_eq!(state["topic"], "member companies of AEI Cyber Security");
-        assert_eq!(qs.len(), 1);
+        // One listability noul, and the deciding-field choice beside it.
+        assert_eq!(qs.len(), 2);
+        assert!(qs.contains_key("decide0"));
         assert!(
             core.is_empty(),
             "no clause markers in this topic: no core choice, {core:?}"
@@ -27242,6 +27505,155 @@ mod tests {
         assert_eq!(count_untried(&m, &store, &none, &HashMap::new()), 1);
         assert_eq!(count_enrichable(&m, &store, &none, &HashMap::new()), 2);
         assert_eq!(enrich_order(&m, &store), ["b", "a"]);
+    }
+
+    /// The Catalan lead list: two hard criteria, a website and contacts.
+    fn criterion_mission() -> Mission {
+        let mut m = mission_with(
+            "professional colleges in Catalonia",
+            &[
+                "will hold elections to their Junta de Govern in 2027",
+                "has more than 500 members",
+            ],
+            &[
+                "name",
+                "website",
+                "general_contact_email",
+                "election_year",
+                "member_count",
+            ],
+        );
+        m.unlistable_constraints = vec![true, true];
+        m.deciding_field = vec![Some("election_year".into()), Some("member_count".into())];
+        m
+    }
+
+    fn named(name: &str) -> Record {
+        let mut r = Record::default();
+        r.fields.insert("name".into(), name.into());
+        r.constraint_status = vec![
+            ConstraintVerdict::NotAddressed,
+            ConstraintVerdict::NotAddressed,
+        ];
+        r
+    }
+
+    #[test]
+    fn an_unmet_criterion_buys_only_the_website_and_its_deciding_fields() {
+        let m = criterion_mission();
+        let none = HashMap::new();
+        let t = HashMap::new();
+        let r = named("Col·legi de Metges");
+        let eligible: Vec<&str> = m
+            .fields
+            .iter()
+            .filter(|f| pair_eligible(&m, &r, "k", f, &none, &t, 2))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(eligible, ["website", "election_year", "member_count"]);
+        assert_eq!(
+            pair_field_order(&m, &r)[..3],
+            ["website", "election_year", "member_count"]
+        );
+        // One criterion met: only the other's deciding field (and the site).
+        let mut r2 = r.clone();
+        r2.constraint_status[0] = ConstraintVerdict::Supports;
+        assert_eq!(gated_fields(&m, &r2).unwrap(), ["website", "member_count"]);
+        // Both met: no gate, contacts are bought.
+        r2.constraint_status[1] = ConstraintVerdict::Supports;
+        assert_eq!(gated_fields(&m, &r2), None);
+        assert!(pair_eligible(
+            &m,
+            &r2,
+            "k",
+            "general_contact_email",
+            &none,
+            &t,
+            2
+        ));
+        // Counting uses the same predicate.
+        let store: BTreeMap<String, Record> = [("k".to_string(), r)].into();
+        assert_eq!(count_enrichable(&m, &store, &none, &t), 3);
+        let tried: HashMap<(String, String), u8> =
+            [(("k".to_string(), "website".to_string()), 1)].into();
+        assert_eq!(count_untried(&m, &store, &tried, &t), 2);
+        // A listable criterion (no gate) changes nothing.
+        let mut open = m.clone();
+        open.unlistable_constraints = vec![false, false];
+        assert_eq!(gated_fields(&open, &store["k"]), None);
+    }
+
+    #[test]
+    fn deciding_fields_are_read_from_the_decide_choices() {
+        let m = criterion_mission();
+        let q = decide_question(&m, 0).unwrap().to_string();
+        assert!(
+            q.contains("Junta de Govern in 2027")
+                && q.contains("election year")
+                && q.contains("none")
+        );
+        let a = crate::typesafe::Answers::fixture(&[], &[("decide0", "f2"), ("decide1", "none")]);
+        assert_eq!(
+            read_deciding_fields(&m, Some(&a)),
+            vec![Some("election_year".to_string()), None]
+        );
+        assert_eq!(
+            read_deciding_fields(&m, None),
+            vec![None, None],
+            "a failed ask"
+        );
+        let mut typed = m.clone();
+        typed.type_constraint = Some(1);
+        assert!(
+            decide_question(&typed, 1).is_none(),
+            "the type is not asked"
+        );
+    }
+
+    #[test]
+    fn a_criterion_is_searched_in_its_own_words() {
+        let q = criterion_query_candidates(
+            "Col·legi de Metges",
+            "will hold elections to their Junta de Govern in 2027",
+        );
+        assert_eq!(
+            q,
+            [
+                "Col·legi de Metges elections Junta de Govern 2027",
+                "Col·legi de Metges elections Junta de Govern"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_starved_round_and_a_failed_recheck_do_not_park_a_row() {
+        assert!(starved_batch(5, 0, 0, 2));
+        assert!(starved_batch(1, 0, 2, 2));
+        assert!(!starved_batch(1, 0, 0, 2), "one empty query is an answer");
+        assert!(!starved_batch(5, 3, 0, 2));
+        let m = criterion_mission();
+        let mut filled = named("a");
+        filled.fields.insert("election_year".into(), "2027".into());
+        let store: BTreeMap<String, Record> =
+            [("a".to_string(), filled), ("b".to_string(), named("b"))].into();
+        let failed = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(recheck_retry_rows(&m, &store, &failed), ["a"]);
+    }
+
+    #[test]
+    fn enrichment_visits_typed_then_qualifying_then_nearly_complete_rows() {
+        let m = criterion_mission();
+        let mut met = named("met");
+        met.constraint_status[0] = ConstraintVerdict::Supports;
+        let mut full = named("full");
+        full.fields.insert("website".into(), "w".into());
+        let store: BTreeMap<String, Record> = [
+            ("full".to_string(), full),
+            ("met".to_string(), met),
+            ("bare".to_string(), named("bare")),
+        ]
+        .into();
+        assert_eq!(enrich_order(&m, &store), ["met", "full", "bare"]);
     }
 
     /// Every key of the shared order, in turn.

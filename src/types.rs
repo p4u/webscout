@@ -238,6 +238,10 @@ pub struct Mission {
     /// type check is off or there is no entity type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_constraint: Option<usize>,
+    /// Per constraint: the field whose value settles it (Jev's `decide{i}`
+    /// at harvest start); `None` for `none`, a failed ask, or the type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deciding_field: Vec<Option<String>>,
     /// The field names the caller fixed (option `fields`); a follow-up
     /// inherits them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
