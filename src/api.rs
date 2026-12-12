@@ -1437,6 +1437,7 @@ impl AppState {
             // every request on the search-driven path exactly as before.
             seed_urls: Vec::new(),
             seen_lines: Default::default(),
+            thread: None,
         }
         .with_progress(tx))
     }

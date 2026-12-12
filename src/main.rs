@@ -720,6 +720,7 @@ async fn run(cli: Cli) -> Result<i32> {
         progress: None,
         seed_urls,
         seen_lines: Default::default(),
+        thread: None,
     };
     let report = scout.run(&query).await?;
     scout.fetcher.log_search_cache_summary();
