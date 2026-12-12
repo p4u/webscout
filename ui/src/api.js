@@ -139,6 +139,23 @@ export async function fetchMcpInfo() {
   return res.json();
 }
 
+/** GET /api/runs/{id}/thread → `{ turns, complete }`, oldest turn first. */
+export async function fetchThread(runId) {
+  let res;
+  try {
+    res = await fetch(`/api/runs/${encodeURIComponent(runId)}/thread`, {
+      headers: { accept: 'application/json' },
+      credentials: 'same-origin',
+    });
+  } catch (err) {
+    throw new ApiError('Could not reach the webscout API. Is it running?', { cause: err });
+  }
+  if (!res.ok) {
+    throw new ApiError((await readErrorBody(res)) || `HTTP ${res.status}`, { status: res.status });
+  }
+  return res.json();
+}
+
 export function downloadUrl(runId, format) {
   return `/api/runs/${encodeURIComponent(runId)}/download?format=${encodeURIComponent(format)}`;
 }
@@ -149,13 +166,14 @@ export function downloadUrl(runId, format) {
  * Partial lines are buffered across chunks; a malformed line is surfaced as a
  * synthetic error event rather than silently dropped.
  */
-export async function* streamSearch({ query, options, signal }) {
+export async function* streamSearch({ query, options, followUpOf, signal }) {
+  const payload = followUpOf ? { query, options, follow_up_of: followUpOf } : { query, options };
   let res;
   try {
     res = await fetch('/api/search', {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/x-ndjson' },
-      body: JSON.stringify({ query, options }),
+      body: JSON.stringify(payload),
       credentials: 'same-origin',
       signal,
     });
