@@ -6282,17 +6282,19 @@ impl Scout {
         report.stats.openalex_searches = self.scholar.budget.searches();
         report.stats.openalex_usd = self.scholar.budget.usd();
         report.stats.openalex_throttled = self.scholar.budget.throttled();
+        report.stats.scholarly_429s = self.scholar.budget.throttle_count();
+        report.stats.scholarly_backoff_ms = self.scholar.budget.backoff_ms();
         if self.scholar.budget.search_throttled() {
             report.notes.push(
-                "OpenAlex searches were throttled this run (HTTP 429); it continued without \
-                 them, while free lookups by paper id went on."
+                "OpenAlex searches were throttled this run (HTTP 429 after backing off); it \
+                 continued without them, while free lookups by paper id went on."
                     .into(),
             );
         }
         if self.scholar.budget.lookup_throttled() {
             report.notes.push(
-                "OpenAlex lookups by paper id were throttled this run (HTTP 429); retraction \
-                 status fell back to Crossref from then on."
+                "OpenAlex lookups by paper id were throttled this run (HTTP 429 after backing \
+                 off); retraction status fell back to Crossref from then on."
                     .into(),
             );
         }

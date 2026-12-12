@@ -1142,9 +1142,14 @@ pub struct Stats {
     pub openalex_searches: usize,
     #[serde(default)]
     pub openalex_usd: f64,
-    /// OpenAlex answered 429; no further OpenAlex call was made this run.
+    /// OpenAlex kept answering 429 after backing off; that call kind stopped this run.
     #[serde(default)]
     pub openalex_throttled: bool,
+    /// 429s from OpenAlex, Crossref or NCBI this run, and the time spent backing off.
+    #[serde(default)]
+    pub scholarly_429s: usize,
+    #[serde(default)]
+    pub scholarly_backoff_ms: u64,
 }
 
 /// Accumulated time and call count for one stage.

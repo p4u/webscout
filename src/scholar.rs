@@ -1212,6 +1212,9 @@ pub struct OpenAlexBudget {
     search_throttled: AtomicBool,
     lookup_throttled: AtomicBool,
     reserved: AtomicBool,
+    /// 429s answered to this run (any scholarly service) and the waits they cost.
+    throttles: AtomicUsize,
+    backoff_ms: AtomicU64,
 }
 
 impl OpenAlexBudget {
@@ -1296,6 +1299,23 @@ impl OpenAlexBudget {
         self.used.load(Ordering::Relaxed)
     }
 
+    pub fn note_throttle(&self) {
+        self.throttles.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn note_backoff(&self, wait: Duration) {
+        self.backoff_ms
+            .fetch_add(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn throttle_count(&self) -> usize {
+        self.throttles.load(Ordering::Relaxed)
+    }
+
+    pub fn backoff_ms(&self) -> u64 {
+        self.backoff_ms.load(Ordering::Relaxed)
+    }
+
     pub fn usd(&self) -> f64 {
         self.micro_usd.load(Ordering::Relaxed) as f64 / 1e6
     }
@@ -1312,20 +1332,172 @@ enum Api {
     Ncbi,
 }
 
-/// One request at a time, spaced at least `gap` apart: for services whose
-/// free tier limits concurrency and rate.
-struct Paced {
-    gap: Duration,
-    last: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+/// A token bucket as pure state: `reserve` books one request at `now` and
+/// says how long to wait; `pause_until` holds every later booking back.
+#[derive(Debug)]
+struct Bucket {
+    rate: f64,
+    burst: f64,
+    tokens: f64,
+    /// The instant tokens last accrued to; past `now` while paused.
+    last: Option<std::time::Instant>,
 }
 
-impl Paced {
-    fn new(gap: Duration) -> Self {
+impl Bucket {
+    fn new(rate: f64, burst: f64) -> Self {
         Self {
-            gap,
-            last: tokio::sync::Mutex::new(None),
+            rate,
+            burst: burst.max(1.0),
+            tokens: 0.0,
+            last: None,
         }
     }
+
+    fn reserve(&mut self, now: std::time::Instant) -> Duration {
+        match self.last {
+            None => {
+                self.tokens = self.burst;
+                self.last = Some(now);
+            }
+            Some(last) if now > last => {
+                let accrued = (now - last).as_secs_f64() * self.rate;
+                self.tokens = (self.tokens + accrued).min(self.burst);
+                self.last = Some(now);
+            }
+            Some(_) => {}
+        }
+        self.tokens -= 1.0;
+        let paused = self
+            .last
+            .map_or(Duration::ZERO, |l| l.saturating_duration_since(now));
+        let debt = if self.tokens < 0.0 {
+            Duration::from_secs_f64(-self.tokens / self.rate)
+        } else {
+            Duration::ZERO
+        };
+        paused + debt
+    }
+
+    fn pause_until(&mut self, until: std::time::Instant) {
+        if self.last.is_none_or(|l| until > l) {
+            self.tokens = self.tokens.min(0.0);
+            self.last = Some(until);
+        }
+    }
+
+    /// The pause still ahead of `now`.
+    fn paused_for(&self, now: std::time::Instant) -> Duration {
+        self.last
+            .map_or(Duration::ZERO, |l| l.saturating_duration_since(now))
+    }
+}
+
+/// A process-wide gate on one service: OpenAlex limits per key (or per IP
+/// without one), not per run, and the API server runs several runs at once.
+/// `serial` also allows one request in flight (Crossref's concurrency limit).
+struct Gate {
+    bucket: Mutex<Bucket>,
+    serial: Option<tokio::sync::Mutex<()>>,
+}
+
+impl Gate {
+    fn new(rate: f64, burst: f64, serial: bool) -> Self {
+        Self {
+            bucket: Mutex::new(Bucket::new(rate, burst)),
+            serial: serial.then(|| tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Wait for this request's turn; a pause set while waiting is honoured.
+    async fn turn(&self) {
+        let wait = self
+            .bucket
+            .lock()
+            .map(|mut b| b.reserve(std::time::Instant::now()))
+            .unwrap_or_default();
+        tokio::time::sleep(wait).await;
+        let more = self
+            .bucket
+            .lock()
+            .map(|b| b.paused_for(std::time::Instant::now()))
+            .unwrap_or_default();
+        tokio::time::sleep(more).await;
+    }
+
+    fn pause(&self, d: Duration) {
+        if let Ok(mut b) = self.bucket.lock() {
+            b.pause_until(std::time::Instant::now() + d);
+        }
+    }
+}
+
+/// OpenAlex allows 30 requests/s per free key and 10/s per IP without one
+/// (help.openalex.org/api/authentication, read 2026-12-12; the key's
+/// `/rate-limit` says 30): the gates run at 80% of that.
+static OPENALEX_KEYED: std::sync::LazyLock<Gate> =
+    std::sync::LazyLock::new(|| Gate::new(24.0, 6.0, false));
+static OPENALEX_ANON: std::sync::LazyLock<Gate> =
+    std::sync::LazyLock::new(|| Gate::new(8.0, 2.0, false));
+static CROSSREF: std::sync::LazyLock<Gate> =
+    std::sync::LazyLock::new(|| Gate::new(1.0 / CROSSREF_GAP.as_secs_f64(), 1.0, true));
+static NCBI: std::sync::LazyLock<Gate> =
+    std::sync::LazyLock::new(|| Gate::new(1.0 / NCBI_GAP.as_secs_f64(), 1.0, true));
+
+/// 429s in a row on one request before its breaker opens: with waits capped
+/// at `THROTTLE_WAIT_MAX`, three waits cover the 30 s `retryAfter` measured
+/// on the anonymous pool.
+const THROTTLE_STRIKES: u32 = 4;
+const THROTTLE_WAIT_MAX: Duration = Duration::from_secs(10);
+
+/// What a 429 leads to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OnThrottle {
+    Retry(Duration),
+    Trip,
+}
+
+/// The decision on the `strike`-th 429 in a row of one request: a spent daily
+/// budget never clears today; otherwise wait `retryAfter` (default 1 s, the
+/// documented usual), capped, plus `jitter` so runs do not retry in lockstep.
+fn on_throttle(
+    strike: u32,
+    retry_after: Option<f64>,
+    reason: Option<&str>,
+    jitter: Duration,
+) -> OnThrottle {
+    if reason == Some("daily_budget") || strike >= THROTTLE_STRIKES {
+        return OnThrottle::Trip;
+    }
+    let secs = retry_after
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .unwrap_or(1.0)
+        .max(0.25);
+    OnThrottle::Retry(Duration::from_secs_f64(secs).min(THROTTLE_WAIT_MAX) + jitter)
+}
+
+/// `retryAfter` and `reason` of a 429: the body's fields, else the header.
+fn throttle_hint(header: Option<&str>, body: &str) -> (Option<f64>, Option<String>) {
+    let v: Option<Value> = serde_json::from_str(body).ok();
+    let from_body = v
+        .as_ref()
+        .and_then(|v| v.get("retryAfter"))
+        .and_then(Value::as_f64);
+    let reason = v
+        .as_ref()
+        .and_then(|v| v.get("reason"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let from_header = header.and_then(|h| h.trim().parse::<f64>().ok());
+    (from_body.or(from_header), reason)
+}
+
+/// Up to 500 ms, from the clock: enough to spread retries apart.
+fn jitter() -> Duration {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64 / 1_000_000)
+        .unwrap_or(0);
+    Duration::from_millis(ms % 500)
 }
 
 /// One run's scholarly clients, budget and metadata cache. Built per run, so
@@ -1336,8 +1508,6 @@ pub struct Scholar {
     cache: Option<crate::search_cache::SearchCache>,
     pub budget: OpenAlexBudget,
     sem: tokio::sync::Semaphore,
-    crossref_pace: Paced,
-    ncbi_pace: Paced,
     /// Metadata by url, `W…` id, `doi:`, `arxiv:` and `pmid:` keys.
     metas: Mutex<HashMap<String, PaperMeta>>,
     /// Jev's metadata screen, by `screen_key`: true passed.
@@ -1371,8 +1541,6 @@ impl Scholar {
             cache,
             budget: OpenAlexBudget::default(),
             sem: tokio::sync::Semaphore::new(SCHOLAR_CONCURRENCY),
-            crossref_pace: Paced::new(CROSSREF_GAP),
-            ncbi_pace: Paced::new(NCBI_GAP),
             metas: Mutex::new(HashMap::new()),
             screened: Mutex::new(HashMap::new()),
             crossref: Mutex::new(HashMap::new()),
@@ -1439,9 +1607,19 @@ impl Scholar {
         u.to_string()
     }
 
-    /// GET a JSON body. A 429 from OpenAlex trips that call kind's breaker;
-    /// Crossref and NCBI are paced and get one retry on a 429. Any failure is
-    /// `None` for this call only.
+    /// The process-wide gate a call kind waits on.
+    fn gate(&self, api: Api) -> &'static Gate {
+        match api {
+            Api::Crossref => &CROSSREF,
+            Api::Ncbi => &NCBI,
+            _ if self.key.is_some() => &OPENALEX_KEYED,
+            _ => &OPENALEX_ANON,
+        }
+    }
+
+    /// GET a JSON body through the service's gate. A 429 pauses the gate for
+    /// every run and is retried (`on_throttle`); only a `Trip` opens the call
+    /// kind's breaker for this run. Any other failure is `None` for this call.
     async fn get_json(
         &self,
         url: &str,
@@ -1453,26 +1631,17 @@ impl Scholar {
             Api::OpenAlexLookup if self.budget.lookup_throttled() => return None,
             _ => {}
         }
-        let pace = match api {
-            Api::Crossref => Some(&self.crossref_pace),
-            Api::Ncbi => Some(&self.ncbi_pace),
+        let gate = self.gate(api);
+        let _permit = match api {
+            Api::OpenAlexSearch | Api::OpenAlexLookup => Some(self.sem.acquire().await.ok()?),
             _ => None,
         };
-        let _permit = match pace {
-            None => Some(self.sem.acquire().await.ok()?),
-            Some(_) => None,
-        };
-        let mut paced = match pace {
-            Some(p) => Some(p.last.lock().await),
+        let _serial = match &gate.serial {
+            Some(m) => Some(m.lock().await),
             None => None,
         };
-        for attempt in 0u32..2 {
-            if let (Some(p), Some(last)) = (pace, paced.as_deref_mut()) {
-                if let Some(t) = *last {
-                    tokio::time::sleep_until(t + p.gap * (1 + attempt * 4)).await;
-                }
-                *last = Some(tokio::time::Instant::now());
-            }
+        for strike in 1u32.. {
+            gate.turn().await;
             let resp = match self.http.get(url).timeout(timeout).send().await {
                 Ok(r) => r,
                 Err(e) => {
@@ -1481,20 +1650,46 @@ impl Scholar {
                 }
             };
             let status = resp.status();
-            let cost = resp
-                .headers()
-                .get("x-ratelimit-cost-usd")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<f64>().ok());
+            let header = |name: &str| {
+                resp.headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            };
+            let cost = header("x-ratelimit-cost-usd").and_then(|v| v.parse::<f64>().ok());
             if status.as_u16() == 429 {
-                match api {
-                    Api::OpenAlexSearch => self.budget.trip_search(),
-                    Api::OpenAlexLookup => self.budget.trip_lookup(),
-                    _ if attempt == 0 => continue,
-                    _ => {}
+                let retry_header = header("retry-after");
+                let body = resp.text().await.unwrap_or_default();
+                let (after, reason) = throttle_hint(retry_header.as_deref(), &body);
+                self.budget.note_throttle();
+                match on_throttle(strike, after, reason.as_deref(), jitter()) {
+                    OnThrottle::Retry(wait) => {
+                        tracing::debug!(
+                            ?api,
+                            strike,
+                            ?wait,
+                            ?reason,
+                            "scholarly request throttled; waiting"
+                        );
+                        self.budget.note_backoff(wait);
+                        gate.pause(wait);
+                        continue;
+                    }
+                    OnThrottle::Trip => {
+                        tracing::debug!(
+                            ?api,
+                            strike,
+                            ?reason,
+                            "scholarly request throttled; giving up"
+                        );
+                        match api {
+                            Api::OpenAlexSearch => self.budget.trip_search(),
+                            Api::OpenAlexLookup => self.budget.trip_lookup(),
+                            _ => {}
+                        }
+                        return None;
+                    }
                 }
-                tracing::debug!(?api, "scholarly request throttled");
-                return None;
             }
             if !status.is_success() {
                 tracing::debug!(status = status.as_u16(), "scholarly request refused");
@@ -2628,6 +2823,64 @@ mod tests {
         c.trip_search();
         assert!(c.throttled() && !c.try_spend());
         assert_eq!(c.searches(), 0);
+    }
+
+    #[test]
+    fn the_bucket_paces_bursts_and_honours_a_pause() {
+        let t0 = std::time::Instant::now();
+        let ms = |d: Duration| d.as_millis();
+        let mut b = Bucket::new(10.0, 2.0);
+        // Two go at once, the rest queue 100 ms apart.
+        assert_eq!(ms(b.reserve(t0)), 0);
+        assert_eq!(ms(b.reserve(t0)), 0);
+        assert_eq!(ms(b.reserve(t0)), 100);
+        assert_eq!(ms(b.reserve(t0)), 200);
+        // A second later the debt is paid and one token has accrued.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(ms(b.reserve(t1)), 0);
+        // A pause holds every booking until it ends, then paces again.
+        b.pause_until(t1 + Duration::from_secs(2));
+        assert_eq!(ms(b.paused_for(t1)), 2000);
+        assert_eq!(ms(b.reserve(t1)), 2100);
+        assert_eq!(ms(b.reserve(t1 + Duration::from_secs(3))), 0);
+        // An earlier pause never shortens a later one.
+        b.pause_until(t1);
+        assert_eq!(ms(b.paused_for(t1 + Duration::from_secs(3))), 0);
+    }
+
+    #[test]
+    fn a_429_waits_and_retries_until_the_strikes_run_out() {
+        let j = Duration::from_millis(7);
+        let secs = |o: OnThrottle| match o {
+            OnThrottle::Retry(d) => Some(d.as_millis()),
+            OnThrottle::Trip => None,
+        };
+        assert_eq!(
+            secs(on_throttle(1, Some(0.012), Some("requests_per_second"), j)),
+            Some(257)
+        );
+        assert_eq!(secs(on_throttle(1, None, None, j)), Some(1007));
+        // A long wait is capped; the strikes, not one wait, cover it.
+        assert_eq!(secs(on_throttle(2, Some(30.0), None, j)), Some(10_007));
+        assert_eq!(
+            on_throttle(THROTTLE_STRIKES, Some(1.0), None, j),
+            OnThrottle::Trip
+        );
+        assert_eq!(
+            on_throttle(1, Some(1.0), Some("daily_budget"), j),
+            OnThrottle::Trip
+        );
+        assert_eq!(secs(on_throttle(1, Some(f64::NAN), None, j)), Some(1007));
+        // The body's fields win over the header.
+        let body =
+            r#"{"error":"Rate limit exceeded","reason":"requests_per_second","retryAfter":0.5}"#;
+        assert_eq!(
+            throttle_hint(Some("1"), body),
+            (Some(0.5), Some("requests_per_second".into()))
+        );
+        assert_eq!(throttle_hint(Some(" 3 "), "<html>"), (Some(3.0), None));
+        assert_eq!(throttle_hint(None, "{}"), (None, None));
+        assert!(jitter() < Duration::from_millis(500));
     }
 
     #[test]
