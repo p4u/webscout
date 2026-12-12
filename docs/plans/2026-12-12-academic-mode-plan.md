@@ -86,7 +86,7 @@ All tasks are sequential: they share src/scout.rs, src/scholar.rs, src/types.rs 
 ## Tasks
 ### Task 1: types, option and stats plumbing
 Model: standard   Repo: /home/p4u/webscout   Files: src/types.rs, src/config.rs, src/main.rs, src/api.rs, src/mcp.rs, src/stats.rs, src/scout.rs, src/output.rs, src/thread.rs
-Goal: `Mission.academic`/`paper_list`/`wants_retracted`, `PassageOrigin` + `Passage.origin`, `PaperMeta`/`PaperKind`/`Retraction`, `Record.paper`, `ScoutReport.papers`, the ten `Stats` fields (all serde-default, skipped when default so non-academic payloads are byte-identical); `AcademicMode` and the `academic`/`openalex_searches_*`/`academic_max_chunks_per_page` tunables; `Credentials.openalex_key` (`OPENALEX_API_KEY`); option `academic` in the catalogue `basic` group, `RunOptions.academic` (unset = server's `--academic`/`WEBSCOUT_ACADEMIC`, the rollback), CLI flag; `runs.jsonl` gains `academic` (spec Interfaces, Compatibility; AC1 option override).
+Goal: `Mission.academic`/`paper_list`/`wants_retracted`, `PassageOrigin` + `Passage.origin`, `PaperMeta`/`PaperKind`/`Retraction`, `Record.paper`, `ScoutReport.papers`, the ten `Stats` fields (all `#[serde(default)]`, always serialized, so old reports load and release check 7 can read `stats.academic` and `openalex_searches` on every run); `AcademicMode` and the `academic`/`openalex_searches_*`/`academic_max_chunks_per_page` tunables; `Credentials.openalex_key` (`OPENALEX_API_KEY`); option `academic` in the catalogue `basic` group, `RunOptions.academic` (unset = server's `--academic`/`WEBSCOUT_ACADEMIC`, the rollback), CLI flag; `runs.jsonl` gains `academic` (spec Interfaces, Compatibility; AC1 option override).
 Patch: /home/p4u/webscout/.delivery/2026-12-12-academic-mode/patches/task-1.patch
 
 Step 1: write the failing test. The `types.rs` tests pin byte-identical non-academic serialization and old-report reads; the `api.rs` test covers option parsing, the server fallback and the catalogue entry; the `stats.rs` tests cover the record field. The other test-module hunks add the new fields to existing struct literals.
@@ -7509,13 +7509,24 @@ Step 3: commit
 
 Interfaces this task provides to later tasks: none.
 
+## Deviations from the spec
+- `paper_list` and `wants_retracted` are asked in their own request (`judge_paper_list`), not in `judge_listability`'s.
+- `source_metadata` is keyed by url; the term check holds one OpenAlex search back with `OpenAlexBudget::reserve_one`.
+- MCP `simple` is unchanged: it prints no source list, so the paper suffix has nowhere to go.
+- `kind_of` also maps `journal-article`; a `preprint`-typed work folds into the preprint kind.
+- The academic `Stats` fields are serialized even when default (see Task 1).
+- Pre-flight F8 ruling (Task 8a): an OpenAlex work counts only after a Jev topical-membership noul (`PAPER_TOPIC_FLOOR` 0.5, to be tuned on the battery), asked beside its constraint checks; off topic is dropped and counted in `stats.off_topic_papers`, a failed ask leaves the row `topic unverified` and never complete.
+- Pre-flight F17: a paper list's bibliographic fields show no per-field source in the tables or CSV; the row's `link` names the work.
+- Pre-flight F18: work titles are compared uncut; only the page title's trailing site segment is cut (`page_title_names`).
+
 ## Merge and release
 1. Full suites on feat/academic-mode: `CARGO_TARGET_DIR=~/.cache/webscout/target cargo fmt --check && CARGO_TARGET_DIR=~/.cache/webscout/target rtk proxy cargo test --release 2>&1 | grep 'test result'` → `test result: ok. 612 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`; `cd ui && npm ci && npm run build` → `✓ built`; `CARGO_TARGET_DIR=~/.cache/webscout/target cargo build --release` with no warnings.
 2. Controller live steps, after the tasks and before the gate audit, with `source /home/p4u/webscout/env` (Parallel, Jev, LLM keys; `OPENALEX_API_KEY` if available) and `CARGO_TARGET_DIR=~/.cache/webscout/target`:
+   - AC1 live probe: `claim_question(…, true)` with two claims against one source's metadata, one stating its venue and one stating a venue the metadata does not give; the first must be supported, the second not.
    - AC8 first: the Transformer question pinned to `https://arxiv.org/pdf/1706.03762` (`--url`, `--academic on`) at the default academic cap (20); it must cite the table's previous-best figures. If it does not, the cause is not the cap: stop and revise Reading papers before tuning.
    - AC5: the `academic` noul for all 102 questions of `test-queries.txt` and the 16 battery questions (a run with `-vv` logs the parse; or a one-off probe of the parse-audit request), table into `results.md`; the evaluator marks which reference questions are scholarly.
    - AC4/AC6: ten answer and three list questions the evaluator picks from `test-queries.txt`, before (d22c827) and after, `academic=auto`: same outcome class, median time within 10%, `stats.openalex_searches == 0` and no `papers` on every non-academic run.
-   - AC2/AC3/AC7: the battery three times with academic mode on (`-f json`, default rounds), graded by the Fable evaluator by `.delivery/academic-mode/test-battery.md` §2-§3; medians and costs before/after tuning in `results.md` (answer ≤ 40 s and ≤ $0.03, list ≤ 4 min, OpenAlex searches within the caps on every run); ten list rows checked by hand for the year constraint. Tuning of `academic_max_chunks_per_page` and `ACADEMIC_EXCERPT_CHARS` lands as `fix(academic): …` commits with the measurement in the comment and tests re-run.
+   - AC2/AC3/AC7: the battery three times with academic mode on (`-f json`, default rounds), graded by the Fable evaluator by `.delivery/academic-mode/test-battery.md` §2-§3; medians and costs before/after tuning in `results.md` (answer ≤ 40 s and ≤ $0.03, list ≤ 4 min, OpenAlex searches within the caps on every run; add `stats.openalex_usd` to the cost by hand, no reported total includes it); ten list rows checked by hand for the year constraint. Tuning of `academic_max_chunks_per_page` and `ACADEMIC_EXCERPT_CHARS` lands as `fix(academic): …` commits with the measurement in the comment and tests re-run.
 3. Gate audit on the branch; fixes re-reviewed.
 4. Merge order: feat/academic-mode → main (one repo).
 5. Release: no version bump or tag (CI builds and pushes `ghcr.io/p4u/webscout` on every push to `main`). Rollback without a deploy: `WEBSCOUT_ACADEMIC=off` on the server.

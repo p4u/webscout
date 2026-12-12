@@ -890,8 +890,8 @@ impl Parallel {
                 continue;
             }
             return Err(ParallelError {
-                // A 4xx other than throttling is a refusal of the request body.
-                rejected: status.is_client_error() && status.as_u16() != 429,
+                // A 400 or 422 refuses the request body; other 4xx are about the account.
+                rejected: matches!(status.as_u16(), 400 | 422),
                 message: format!(
                     "parallel returned HTTP {status}: {}",
                     raw.chars().take(200).collect::<String>()

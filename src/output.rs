@@ -10,7 +10,7 @@ use anyhow::Result;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::types::{MissionKind, Outcome, ScoutReport};
+use crate::types::{MissionKind, Outcome, Record, ScoutReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 #[value(rename_all = "lower")]
@@ -86,11 +86,26 @@ fn columns(report: &ScoutReport) -> Vec<String> {
     cols
 }
 
+/// The page a field's value came from, when it is not the row's own. A paper
+/// list's bibliographic fields have none: the row's `link` names the work.
+fn field_source<'a>(report: &ScoutReport, r: &'a Record, field: &str) -> Option<&'a str> {
+    if crate::scout::is_paper_field(&report.mission, field) {
+        return None;
+    }
+    r.provenance
+        .get(field)
+        .map(|fs| fs.source_url.as_str())
+        .filter(|u| *u != r.source_url)
+}
+
 /// Fields whose provenance source URL differs from the record's `source_url` in
 /// at least one record.  These get extra `{field}_source_url` columns in CSV.
 fn provenance_extra_cols(report: &ScoutReport, cols: &[String]) -> Vec<String> {
     let mut extra: Vec<String> = Vec::new();
     for col in cols {
+        if crate::scout::is_paper_field(&report.mission, col) {
+            continue;
+        }
         let has_different = report.records.iter().any(|r| {
             r.provenance
                 .get(col)
@@ -168,14 +183,7 @@ fn records_table(report: &ScoutReport) -> String {
             .iter()
             .map(|c| {
                 let val = escape_pipes(r.get(c));
-                // Show per-field source only when it differs from the row source_url.
-                let prov_note = r.provenance.get(c).and_then(|fs| {
-                    if fs.source_url != r.source_url {
-                        Some(format!(" ← {}", fs.source_url))
-                    } else {
-                        None
-                    }
-                });
+                let prov_note = field_source(report, r, c).map(|u| format!(" ← {u}"));
                 match prov_note {
                     Some(note) => format!("{val}{}", escape_pipes(&note)),
                     None => val,
@@ -347,14 +355,7 @@ fn render_terminal(report: &ScoutReport) -> String {
                     if v.is_empty() {
                         return String::new();
                     }
-                    // Show per-field source only when it differs from the row source_url.
-                    let prov_note = r.provenance.get(c).and_then(|fs| {
-                        if fs.source_url != r.source_url {
-                            Some(format!(" ← {}", fs.source_url))
-                        } else {
-                            None
-                        }
-                    });
+                    let prov_note = field_source(report, r, c).map(|u| format!(" ← {u}"));
                     match prov_note {
                         Some(note) => format!("{}: {}{}", c, v, note),
                         None => format!("{}: {}", c, v),
@@ -551,6 +552,7 @@ mod tests {
                 constraint_status: Vec::new(),
                 entity_binding: EntityBinding::Unresolved,
                 paper: None,
+                topic_unverified: false,
             }],
             answer: None,
             evidence: vec![],
@@ -607,6 +609,32 @@ mod tests {
             row.contains("https://example.org/contact"),
             "row should contain the provenance URL: {row}"
         );
+    }
+
+    #[test]
+    fn a_paper_lists_bibliographic_fields_carry_no_per_field_source() {
+        let mut r = sample();
+        r.mission.paper_list = true;
+        r.mission.fields = vec!["title".into(), "venue".into()];
+        r.records[0]
+            .fields
+            .insert("title".into(), "Pinocchio".into());
+        r.records[0]
+            .fields
+            .insert("venue".into(), "IEEE S&P".into());
+        for f in ["title", "venue"] {
+            r.records[0].provenance.insert(
+                f.to_string(),
+                FieldSource {
+                    source_url: "https://openalex.org/W1".into(),
+                    grounding: 1.0,
+                },
+            );
+        }
+        for fmt in [Format::Csv, Format::Markdown, Format::Terminal] {
+            let out = render(&r, fmt).unwrap();
+            assert!(!out.contains("openalex.org/W1"), "{out}");
+        }
     }
 
     #[test]

@@ -164,6 +164,20 @@ pub fn doi_in(s: &str) -> Option<String> {
     let doi = doi
         .trim_end_matches(['.', ',', ';', ':', ')', ']', '/', '"', '\''])
         .to_ascii_lowercase();
+    // A file or version suffix is not part of the DOI: Springer's
+    // `/content/pdf/<doi>.pdf`, bioRxiv and medRxiv's `<doi>v2.full.pdf`.
+    static BIO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static PDF: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let doi = if doi.starts_with("10.1101/") {
+        re(
+            r"(?:v\d+)?(?:\.(?:full\.pdf\+html|full\.pdf|full-text|full|abstract|article-info|article-metrics|supplementary-material|pdf))?$",
+            &BIO,
+        )
+        .replace(&doi, "")
+        .into_owned()
+    } else {
+        re(r"\.pdf$", &PDF).replace(&doi, "").into_owned()
+    };
     valid_doi(&doi).then_some(doi)
 }
 
@@ -280,25 +294,43 @@ pub fn on_preprint_server(url: &str) -> bool {
 
 // --------------------------------------------------------------- titles --
 
-/// A title reduced for exact comparison: markup and LaTeX commands removed, a
-/// leading `RETRACTED:`/`WITHDRAWN:`/`[id]` and a trailing site segment cut,
-/// diacritics folded, lowercase, alphanumerics only.
+/// A page title reduced for exact comparison: `normalize_work_title` after a
+/// trailing "| Site" segment is cut.
 pub fn normalize_title(title: &str) -> String {
+    normalize_work_title(cut_site_segment(&strip_title_markup(title)))
+}
+
+/// A record's title reduced for exact comparison: markup and LaTeX commands
+/// removed, diacritics folded, lowercase, alphanumerics only. No segment is
+/// cut, so "… — a randomized trial" stays distinct from its shorter namesake.
+pub fn normalize_work_title(title: &str) -> String {
+    crate::scout::fold_ascii_lower(&strip_title_markup(title))
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// Markup, LaTeX commands and a leading `RETRACTED:`/`WITHDRAWN:`/`[id]` removed.
+fn strip_title_markup(title: &str) -> String {
     static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static TEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static LEAD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let t = re(r"<[^>]*>", &TAG).replace_all(title, " ");
     let t = re(r"\\[A-Za-z]+", &TEX).replace_all(&t, " ");
-    let t = re(
+    re(
         r"(?i)^\s*(?:(?:retracted|withdrawn)\s*:\s*|\[[^\]]*\]\s*)+",
         &LEAD,
     )
-    .replace(&t, "");
-    let t = cut_site_segment(t.trim());
-    crate::scout::fold_ascii_lower(t)
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect()
+    .replace(&t, "")
+    .trim()
+    .to_string()
+}
+
+/// Does a page title name this work: equal whole, or once a site segment is cut?
+pub fn page_title_names(page_title: &str, work_title: &str) -> bool {
+    let work = normalize_work_title(work_title);
+    !work.is_empty()
+        && (work == normalize_work_title(page_title) || work == normalize_title(page_title))
 }
 
 /// The title without a trailing "| Site" segment, cut as `title_key` cuts it.
@@ -333,14 +365,24 @@ pub fn is_file_name_title(title: &str) -> bool {
 /// The work whose normalised title equals `title`'s; several equal ones are
 /// settled by a published location, and a remaining tie matches nothing.
 pub fn match_title<'a>(title: &str, works: &'a [Work]) -> Option<&'a Work> {
-    let want = normalize_title(title);
-    if want.is_empty() {
+    let whole = normalize_work_title(title);
+    if normalize_title(title).is_empty() {
         return None;
     }
-    let equal: Vec<&Work> = works
+    fn titled<'w>(w: &&'w Work) -> &'w str {
+        w.title.as_deref().unwrap_or_default()
+    }
+    // Equal whole titles first; the site-segment cut only when none is.
+    let mut equal: Vec<&Work> = works
         .iter()
-        .filter(|w| normalize_title(w.title.as_deref().unwrap_or_default()) == want)
+        .filter(|w| normalize_work_title(titled(w)) == whole)
         .collect();
+    if equal.is_empty() {
+        equal = works
+            .iter()
+            .filter(|w| page_title_names(title, titled(w)))
+            .collect();
+    }
     match equal.len() {
         0 => None,
         1 => Some(equal[0]),
@@ -670,12 +712,16 @@ pub fn source_label(meta: Option<&PaperMeta>, url: &str) -> String {
         Some(m) if m.kind == PaperKind::Preprint && !m.peer_reviewed_version => {
             parts.push("preprint".into())
         }
-        Some(m) if on_preprint_server(url) => parts.push(match (&m.venue, m.year) {
-            (Some(v), Some(y)) => format!("preprint copy of a paper published in {v} ({y})"),
-            (Some(v), None) => format!("preprint copy of a paper published in {v}"),
-            _ => "preprint copy of a published paper".into(),
-        }),
-        None if on_preprint_server(url) => {
+        Some(m) if on_preprint_server(url) && m.peer_reviewed_version => {
+            parts.push(match (&m.venue, m.year) {
+                (Some(v), Some(y)) => format!("preprint copy of a paper published in {v} ({y})"),
+                (Some(v), None) => format!("preprint copy of a paper published in {v}"),
+                _ => "preprint copy of a published paper".into(),
+            })
+        }
+        // On a preprint server with no published version on record, whatever
+        // the record's type says: never "published in".
+        _ if on_preprint_server(url) => {
             parts.push("preprint server copy; publication status unknown".into())
         }
         _ => {}
@@ -692,6 +738,8 @@ pub fn is_paper_source(url: &str, meta: Option<&PaperMeta>) -> bool {
 /// An arXiv API entry as metadata: the fallback when OpenAlex has no work.
 pub fn parse_arxiv_atom(xml: &str) -> Option<PaperMeta> {
     let entry = between(xml, "<entry>", "</entry>")?;
+    // The API reports an error as an entry titled "Error" with no paper id.
+    let id = between(entry, "<id>", "</id>").and_then(arxiv_id)?;
     let title = clean_meta_text(&decode_xml(between(entry, "<title>", "</title>")?), 300);
     let year = between(entry, "<published>", "</published>")
         .and_then(|d| d.get(..4)?.parse::<u32>().ok())
@@ -711,7 +759,6 @@ pub fn parse_arxiv_atom(xml: &str) -> Option<PaperMeta> {
     let doi = between(entry, "<arxiv:doi>", "</arxiv:doi>")
         .map(|d| d.trim().to_ascii_lowercase())
         .filter(|d| valid_doi(d));
-    let id = between(entry, "<id>", "</id>").and_then(arxiv_id);
     let summary = between(entry, "<summary>", "</summary>")
         .map(|s| clean_meta_text(&decode_xml(s), 6_000))
         .unwrap_or_default();
@@ -723,7 +770,7 @@ pub fn parse_arxiv_atom(xml: &str) -> Option<PaperMeta> {
         peer_reviewed_version: journal.is_some() || doi.is_some(),
         venue: journal,
         doi,
-        arxiv_id: id,
+        arxiv_id: Some(id),
         kind: PaperKind::Preprint,
         abstract_text: summary,
         ..Default::default()
@@ -832,7 +879,15 @@ pub fn normalize_after_date(raw: &str, today: &str) -> Option<String> {
         [y, m, d] => (num(y, 4)?, num(m, 2)?, num(d, 2)?),
         _ => return None,
     };
-    if y < 1600 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    // A date Parallel refuses costs a degrade step.
+    if y < 1600 || !(1..=12).contains(&m) || !(1..=days).contains(&d) {
         return None;
     }
     let date = format!("{y:04}-{m:02}-{d:02}");
@@ -1007,7 +1062,7 @@ pub fn screen_key(m: &PaperMeta) -> String {
         .clone()
         .or_else(|| m.doi.as_ref().map(|d| format!("doi:{d}")))
         .or_else(|| m.arxiv_id.as_ref().map(|a| format!("arxiv:{a}")))
-        .unwrap_or_else(|| format!("title:{}", normalize_title(&m.title)))
+        .unwrap_or_else(|| format!("title:{}", normalize_work_title(&m.title)))
 }
 
 impl Scholar {
@@ -1032,6 +1087,15 @@ impl Scholar {
     pub fn discovered(&self, url: &str, w: &Work) {
         if let Ok(mut d) = self.discovered.lock() {
             d.insert(url.to_string(), w.clone());
+        }
+    }
+
+    /// The discovery work at `from` is also what `to` shows (a redirect).
+    pub fn alias(&self, from: &str, to: &str) {
+        if let Ok(mut d) = self.discovered.lock()
+            && let Some(w) = d.get(from).cloned()
+        {
+            d.entry(to.to_string()).or_insert(w);
         }
     }
 
@@ -1092,7 +1156,7 @@ impl Scholar {
         let resp = match self.http.get(url).timeout(timeout).send().await {
             Ok(r) => r,
             Err(e) => {
-                tracing::debug!(error = %e, "scholarly request failed");
+                tracing::debug!(error = %e.without_url(), "scholarly request failed");
                 return None;
             }
         };
@@ -1311,7 +1375,18 @@ impl Scholar {
                 found = Some((work_meta(w), w.is_retracted));
             }
         }
-        let (meta, oa_retracted) = found?;
+        let Some((meta, oa_retracted)) = found else {
+            // OpenAlex had no answer (no such work, a timeout, the breaker):
+            // Crossref still settles a DOI's retraction, and both are asked.
+            let doi = ids.doi.clone()?;
+            let crossref = self.crossref_retracted(&doi).await?;
+            let meta = PaperMeta {
+                doi: Some(doi),
+                retraction: retraction_status(true, None, Some(crossref)),
+                ..Default::default()
+            };
+            return Some(self.keep(url, meta));
+        };
         let meta = self.with_retraction(meta, oa_retracted, url).await;
         Some(self.keep(url, meta))
     }
@@ -1447,6 +1522,22 @@ mod tests {
             !ids_from_url("https://www.acc.org/latest-in-cardiology/articles/2021/03/step-1").any()
         );
         assert!(!ids_from_url("not a url").any());
+        for (u, want) in [
+            (
+                "https://www.medrxiv.org/content/10.1101/2020.07.15.20151852v1",
+                "10.1101/2020.07.15.20151852",
+            ),
+            (
+                "https://www.biorxiv.org/content/10.1101/2020.03.22.002386v3.full.pdf",
+                "10.1101/2020.03.22.002386",
+            ),
+            (
+                "https://link.springer.com/content/pdf/10.1007/978-3-662-49896-5_11.pdf",
+                "10.1007/978-3-662-49896-5_11",
+            ),
+        ] {
+            assert_eq!(ids_from_url(u).doi.as_deref(), Some(want), "{u}");
+        }
     }
 
     #[test]
@@ -1524,6 +1615,29 @@ mod tests {
             Some("W2626778328")
         );
         assert!(match_title("Attention Is All You Need", &[a.clone(), a]).is_none());
+        // A work's own trailing clause is never cut, so two such works differ.
+        let trial = |t: &str, id: &str| {
+            let mut v = transformer();
+            v["title"] = t.into();
+            v["id"] = id.into();
+            work(v)
+        };
+        let both = vec![
+            trial("Aspirin — a randomized trial", "https://openalex.org/W1"),
+            trial("Aspirin — a protocol", "https://openalex.org/W2"),
+        ];
+        assert_eq!(
+            match_title("Aspirin — a randomized trial", &both)
+                .unwrap()
+                .openalex_id()
+                .as_deref(),
+            Some("W1")
+        );
+        assert!(page_title_names(
+            "Aspirin — a protocol | BMJ",
+            "Aspirin — a protocol"
+        ));
+        assert!(!page_title_names("Aspirin", "Aspirin — a protocol"));
         assert!(is_file_name_title("nejmoa2032183_appendix.pdf"));
         assert!(!is_file_name_title("Attention Is All You Need"));
     }
@@ -1646,6 +1760,18 @@ mod tests {
             "preprint server copy; publication status unknown"
         );
         assert_eq!(source_label(None, "https://example.org/x"), "");
+        // A repository-only work typed `article` is never "published in" its server.
+        let unpublished = PaperMeta {
+            title: "x".into(),
+            kind: PaperKind::Journal,
+            peer_reviewed_version: false,
+            venue: Some("arXiv".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            source_label(Some(&unpublished), "https://arxiv.org/pdf/2401.00001"),
+            "preprint server copy; publication status unknown"
+        );
         let retracted = PaperMeta {
             title: "x".into(),
             kind: PaperKind::Journal,
@@ -1718,6 +1844,9 @@ mod tests {
         assert_eq!(m.abstract_text, "The dominant & best.");
         assert!(m.peer_reviewed_version && m.kind == PaperKind::Preprint);
         assert!(parse_arxiv_atom("<feed></feed>").is_none());
+        let error = r#"<feed><entry><id>http://arxiv.org/api/errors#incorrect_id_format</id>
+            <title>Error</title><summary>incorrect id format</summary></entry></feed>"#;
+        assert!(parse_arxiv_atom(error).is_none());
     }
 
     #[test]
@@ -1773,6 +1902,9 @@ mod tests {
             ("2031-01-01", None),
             ("1500-01-01", None),
             ("2011-13-01", None),
+            ("2011-04-31", None),
+            ("2021-02-29", None),
+            ("2020-02-29", Some("2020-02-29")),
             ("2011-1-1", None),
             ("after 2010", None),
             ("", None),

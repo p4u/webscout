@@ -517,6 +517,11 @@ pub struct Record {
     /// (never complete) or on any other list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paper: Option<PaperMeta>,
+
+    /// Paper lists: an OpenAlex work whose topical-membership ask failed.
+    /// Kept, but never complete.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub topic_unverified: bool,
 }
 
 /// What a passage establishes about one mission constraint for one record.
@@ -1093,6 +1098,9 @@ pub struct Stats {
     /// Retracted papers left out of a paper list.
     #[serde(default)]
     pub retracted_excluded: usize,
+    /// OpenAlex works Jev read as off the requested topic, left out of a list.
+    #[serde(default)]
+    pub off_topic_papers: usize,
     /// Paper sources whose retraction lookups all failed.
     #[serde(default)]
     pub retraction_unchecked: usize,

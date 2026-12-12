@@ -532,6 +532,7 @@ mod tests {
             constraint_status: vec![ConstraintVerdict::Supports],
             entity_binding: EntityBinding::Same,
             paper: None,
+            topic_unverified: false,
         }
     }
 
