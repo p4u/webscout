@@ -581,6 +581,11 @@ pub struct Tunables {
     /// while the planner is reserved for exploit (`site:`) angles.
     pub research_plan: bool,
 
+    /// Lists: check per record that the item is of the requested type (the
+    /// `type_constraint`). A petition page put 245 signatories' names on a
+    /// list of professional colleges (2026-12-12, CRM baseline).
+    pub type_check: bool,
+
     /// Minimum Jev probability that a generated query would name entities
     /// matching the anchors and filters, before we bother searching it. P4:
     /// spending a search on a query Jev says would be about the wrong topic
@@ -729,6 +734,7 @@ impl Default for Tunables {
             select_confidence: 0.5,
             enrich_results_per_query: 5,
             research_plan: true,
+            type_check: true,
 
             search_lane_timeout: Duration::from_secs(20),
             search_cache: true,

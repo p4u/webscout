@@ -398,6 +398,11 @@ struct Cli {
     #[arg(long)]
     no_plan: bool,
 
+    /// Turn off the check that each list item is of the requested type (the
+    /// API's `type_check: false`).
+    #[arg(long)]
+    no_type_check: bool,
+
     /// Fix the result's field names: comma-separated snake_case names (at
     /// most 20), the same as the API's `fields` option.
     #[arg(long, value_name = "a,b,c")]
@@ -572,6 +577,9 @@ async fn run(cli: Cli) -> Result<i32> {
     }
     if cli.no_plan {
         tune.research_plan = false;
+    }
+    if cli.no_type_check {
+        tune.type_check = false;
     }
     if cli.no_search_cache {
         tune.search_cache = false;

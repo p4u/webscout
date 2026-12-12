@@ -556,6 +556,12 @@ pub fn catalogue() -> Vec<OptionGroup> {
                     false,
                     "Ignore search results saved in the last few hours and ask the search engines again. Use it when something changed very recently.",
                 ),
+                bool_opt(
+                    "type_check",
+                    "Check each item's type",
+                    d.type_check,
+                    "For lists: keep only items that are of the kind asked for (a list of colleges drops the signatories, sponsors and section headings on the same page). Turn it off when the pages never say what their items are.",
+                ),
                 string_opt(
                     "urls",
                     "Pages to read",
@@ -1098,6 +1104,7 @@ impl RunOptions {
                 "select_confidence" => out.tune.select_confidence = want_f64(spec, v)?,
                 "no_plan" => out.tune.research_plan = !want_bool(spec, v)?,
                 "no_search_cache" => out.tune.search_cache = !want_bool(spec, v)?,
+                "type_check" => out.tune.type_check = want_bool(spec, v)?,
                 "no_follow" => out.follow = !want_bool(spec, v)?,
                 "no_enrich" => out.enrich = !want_bool(spec, v)?,
                 "no_auto" => out.auto = !want_bool(spec, v)?,

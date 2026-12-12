@@ -262,7 +262,7 @@ fn restore_provenance_fields(report: &mut ScoutReport, prov: &[(String, String, 
 /// received an email, and the run ended with 1 complete record in 133
 /// minutes.
 fn enrich_order(mission: &Mission, store: &BTreeMap<String, Record>) -> Vec<String> {
-    let mut ordered: Vec<(String, usize, f64)> = store
+    let mut ordered: Vec<(String, bool, usize, f64)> = store
         .iter()
         .map(|(k, r)| {
             let missing = mission
@@ -270,14 +270,17 @@ fn enrich_order(mission: &Mission, store: &BTreeMap<String, Record>) -> Vec<Stri
                 .iter()
                 .filter(|f| r.get(f).trim().is_empty())
                 .count();
-            (k.clone(), missing, r.grounding)
+            (k.clone(), type_supported(mission, r), missing, r.grounding)
         })
         .collect();
+    // Rows of the requested type first: wrong-type rows two fields short
+    // captured the queue (2026-12-12, CRM -11).
     ordered.sort_by(|a, b| {
-        a.1.cmp(&b.1)
-            .then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+        b.1.cmp(&a.1)
+            .then(a.2.cmp(&b.2))
+            .then(b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
     });
-    ordered.into_iter().map(|(k, _, _)| k).collect()
+    ordered.into_iter().map(|(k, ..)| k).collect()
 }
 
 /// How many (entity, field) pairs still have enrichment work left — the same
@@ -700,7 +703,14 @@ fn count_untried(
     attempts: &HashMap<(String, String), u8>,
     templates: &HashMap<String, EnrichTemplates>,
 ) -> usize {
-    count_pairs_below(mission, store, attempts, templates, 1)
+    // Rows of an unverified type do not hold the plateau open: hundreds of
+    // signatories' names would (2026-12-12, CRM -11).
+    let typed: BTreeMap<String, Record> = store
+        .iter()
+        .filter(|(_, r)| type_supported(mission, r))
+        .map(|(k, r)| (k.clone(), r.clone()))
+        .collect();
+    count_pairs_below(mission, &typed, attempts, templates, 1)
 }
 
 /// Unfilled, workable (entity, field) pairs with fewer than `cap` attempts.
@@ -1048,6 +1058,144 @@ fn field_mirrors_constraint(field: &str, constraint: &str) -> bool {
     ftokens.iter().all(|ft| ctokens.iter().any(|ct| ct == ft))
 }
 
+/// A type phrase's content words, stemmed: "professional colleges" and "is
+/// a professional college" both give {professional, college}.
+fn type_words(s: &str) -> HashSet<String> {
+    const STOP: &[&str] = &[
+        "a", "an", "the", "is", "are", "be", "of", "one", "in", "on", "that", "which", "who", "it",
+        "its", "their", "and", "or",
+    ];
+    crate::types::strip_accents(&s.to_lowercase())
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !STOP.contains(w))
+        .map(|w| {
+            if let Some(stem) = w.strip_suffix("ies") {
+                format!("{stem}y")
+            } else if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") {
+                w[..w.len() - 1].to_string()
+            } else {
+                w.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The code-built gloss of the type constraint. It names no excluded kind:
+/// a list of researchers or of companies must not be told its items are
+/// "not a person" or "not a company".
+fn type_gloss(entity_type: &str) -> String {
+    format!(
+        "the item is itself one of the {entity_type} the request asks for, not a different kind \
+         of thing that appears on the same page (a signatory, a sponsor, a parent or member body \
+         of another kind, a section heading)"
+    )
+}
+
+/// Record, or append, the constraint that states the entity type (`on`:
+/// `Tunables::type_check`). A constraint whose content words cover the
+/// type's is reused; a carried mission keeps the index it has.
+fn ensure_type_constraint(m: &mut Mission, on: bool) {
+    if !on || m.type_constraint.is_some() {
+        return;
+    }
+    let et = m.entity_type.trim().to_string();
+    let want = type_words(&et);
+    if want.is_empty() {
+        return;
+    }
+    // Only a constraint that says the type and nothing else: one that also
+    // carries a criterion ("is a professional college holding elections in
+    // 2027") must keep its re-check, `decide{i}` and estimate asks.
+    if let Some(i) = m.constraints.iter().position(|c| type_words(c) == want) {
+        m.type_constraint = Some(i);
+        return;
+    }
+    m.constraint_glosses
+        .resize(m.constraints.len(), String::new());
+    m.constraints.push(format!("is one of the {et}"));
+    m.constraint_glosses.push(type_gloss(&et));
+    m.type_constraint = Some(m.constraints.len() - 1);
+}
+
+/// The type constraint is listable and never names a set: it stays in every
+/// goal and never arms `other_set_exclusions` (with `None`, an anchor in
+/// the type, "Decidim integrators", would make it set-defining).
+fn pin_type_listability(m: &mut Mission) {
+    let Some(t) = m.type_constraint else { return };
+    let n = m.constraints.len();
+    m.unlistable_constraints.resize(n, false);
+    m.set_defining.resize(n, None);
+    if t < n {
+        m.unlistable_constraints[t] = false;
+        m.set_defining[t] = Some(false);
+    }
+}
+
+/// The `r{n}` re-check questions over the touched rows' enriched facts, and
+/// each id's (store key, constraint index). The type constraint is not
+/// asked (see `ensure_type_constraint`).
+fn recheck_questions(
+    mission: &Mission,
+    store: &BTreeMap<String, Record>,
+    touched: &[String],
+) -> (Vec<(String, Value)>, Vec<(String, String, usize)>) {
+    let entity_field = mission.entity_field.clone();
+    let mut questions: Vec<(String, Value)> = Vec::new();
+    // One id per (store key, constraint index), in pushed order.
+    let mut owners: Vec<(String, String, usize)> = Vec::new();
+    for key in touched {
+        let Some(rec) = store.get(key) else { continue };
+        let entity = rec
+            .fields
+            .get(&entity_field)
+            .cloned()
+            .unwrap_or_else(|| key.clone());
+        let facts = mission
+            .fields
+            .iter()
+            .filter_map(|f| {
+                rec.fields
+                    .get(f)
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!("{f}={v}"))
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        for (j, cst) in mission.constraints.iter().enumerate() {
+            // The type is judged on the listing page, not on a name and
+            // a website, and here `contradicts` would always win.
+            if mission.type_constraint == Some(j) {
+                continue;
+            }
+            let gloss = mission
+                .constraint_glosses
+                .get(j)
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let id = format!("r{}", owners.len());
+            questions.push((
+                id.clone(),
+                enriched_facts_constraint_question(&entity, &facts, cst, gloss),
+            ));
+            owners.push((id, key.clone(), j));
+        }
+    }
+    (questions, owners)
+}
+
+/// The verdicts exclude the row on its type.
+fn type_contradicted(m: &Mission, status: &[ConstraintVerdict]) -> bool {
+    m.type_constraint
+        .is_some_and(|t| status.get(t) == Some(&ConstraintVerdict::Contradicts))
+}
+
+/// The row's type is supported, or no type is checked.
+fn type_supported(m: &Mission, r: &Record) -> bool {
+    m.type_constraint
+        .is_none_or(|t| r.constraint_status.get(t) == Some(&ConstraintVerdict::Supports))
+}
+
 /// Build the listability ask for a mission: one `noul` per constraint,
 /// batched into a single request. Pure, so the wording is unit-testable
 /// without a Jev round trip.
@@ -1059,7 +1207,11 @@ fn field_mirrors_constraint(field: &str, constraint: &str) -> bool {
 /// entities" are different claims and only the first is being asked.
 fn listability_questions(m: &Mission) -> (Value, serde_json::Map<String, Value>, Vec<String>) {
     let mut pairs = Vec::with_capacity(m.constraints.len());
+    // The type constraint is not asked: `pin_type_listability` settles it.
     for (i, c) in m.constraints.iter().enumerate() {
+        if m.type_constraint == Some(i) {
+            continue;
+        }
         let gloss = m.constraint_glosses.get(i).filter(|s| !s.is_empty());
         let wording = match gloss {
             Some(g) => format!("{c} — meaning: {g}"),
@@ -1096,7 +1248,7 @@ fn listability_questions(m: &Mission) -> (Value, serde_json::Map<String, Value>,
     // A constraint the anchor token rule would treat as naming the set gets
     // the judge's reading too: is it a published set with its own list?
     for (i, c) in m.constraints.iter().enumerate() {
-        if !constraint_carries_anchor(m, c) {
+        if m.type_constraint == Some(i) || !constraint_carries_anchor(m, c) {
             continue;
         }
         pairs.push((
@@ -5339,6 +5491,8 @@ struct PageHarvest {
     /// Records dropped because a constraint was contradicted (a subset of
     /// `rejected`, broken out for `Stats::excluded_contradicted`).
     contradicted: usize,
+    /// Of those, records whose type constraint was contradicted.
+    type_contradicted: usize,
     /// (record, constraint) pairs kept but unverified on this page.
     unverified_constraints: usize,
     /// Records dropped because the page described a different organisation
@@ -5760,9 +5914,11 @@ pub(crate) fn rank_records(records: &mut [Record], mission: &Mission, order: Rec
         mission.entity_field.clone()
     };
     let clean = |r: &Record| {
-        !r.constraint_status
-            .iter()
-            .any(|v| *v == ConstraintVerdict::Contradicts)
+        type_supported(mission, r)
+            && !r
+                .constraint_status
+                .iter()
+                .any(|v| *v == ConstraintVerdict::Contradicts)
     };
     let supported = |r: &Record| {
         r.constraint_status
@@ -7458,7 +7614,10 @@ impl Scout {
                 mission.target_count = target;
                 implied_target = implied;
             } else {
+                // A paper list is typed by its works (`run_paper_list`).
+                ensure_type_constraint(&mut mission, self.t().type_check);
                 self.judge_listability(&mut mission).await;
+                pin_type_listability(&mut mission);
             }
             // The report was cloned before the judgment; carry the effective
             // mission (unlistable flags, listing core) into the payload so a
@@ -8126,6 +8285,7 @@ impl Scout {
             importance_constraints: Vec::new(),
             ranked_by_importance: false,
             term_question: false,
+            type_constraint: None,
             pinned_fields: Vec::new(),
         };
 
@@ -8582,6 +8742,7 @@ impl Scout {
             importance_constraints: Vec::new(),
             ranked_by_importance: false,
             term_question: false,
+            type_constraint: None,
             pinned_fields: Vec::new(),
         };
         let new_mission = carried_from_first_parse(new_mission, prev);
@@ -9020,6 +9181,7 @@ impl Scout {
                 report.stats.quarantined += page.quarantined_chunks;
                 report.stats.rejected_ungrounded += page.rejected;
                 report.stats.excluded_contradicted += page.contradicted;
+                report.stats.type_excluded += page.type_contradicted;
                 report.stats.constraints_unverified += page.unverified_constraints;
                 report.stats.wrong_entity_rejected += page.wrong_entity;
                 seen_urls.insert(page.url.clone());
@@ -11252,6 +11414,7 @@ impl Scout {
             quarantined_chunks: 0,
             rejected: 0,
             contradicted: 0,
+            type_contradicted: 0,
             unverified_constraints: 0,
             wrong_entity: 0,
         };
@@ -11575,6 +11738,9 @@ impl Scout {
                 if outcome.excluded {
                     out.rejected += 1;
                     out.contradicted += 1;
+                    if type_contradicted(mission, &outcome.status) {
+                        out.type_contradicted += 1;
+                    }
                     tracing::debug!(
                         support = r.constraint_support,
                         page_support = r.page_constraint_support,
@@ -18266,6 +18432,10 @@ impl Scout {
                 break;
             }
             let Some(rec) = store.get(key) else { continue };
+            // Rows whose type is unverified wait while a typed row has work.
+            if !type_supported(mission, rec) && !pairs.is_empty() {
+                break;
+            }
             let entity_value = rec
                 .fields
                 .get(&mission.entity_field)
@@ -19385,43 +19555,7 @@ impl Scout {
         if mission.constraints.is_empty() || touched.is_empty() {
             return 0;
         }
-        let entity_field = mission.entity_field.clone();
-        let mut questions: Vec<(String, Value)> = Vec::new();
-        // One id per (store key, constraint index), in pushed order.
-        let mut owners: Vec<(String, String, usize)> = Vec::new();
-        for key in touched {
-            let Some(rec) = store.get(key) else { continue };
-            let entity = rec
-                .fields
-                .get(&entity_field)
-                .cloned()
-                .unwrap_or_else(|| key.clone());
-            let facts = mission
-                .fields
-                .iter()
-                .filter_map(|f| {
-                    rec.fields
-                        .get(f)
-                        .map(|v| v.trim())
-                        .filter(|v| !v.is_empty())
-                        .map(|v| format!("{f}={v}"))
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            for (j, cst) in mission.constraints.iter().enumerate() {
-                let gloss = mission
-                    .constraint_glosses
-                    .get(j)
-                    .map(|s| s.trim())
-                    .unwrap_or("");
-                let id = format!("r{}", owners.len());
-                questions.push((
-                    id.clone(),
-                    enriched_facts_constraint_question(&entity, &facts, cst, gloss),
-                ));
-                owners.push((id, key.clone(), j));
-            }
-        }
+        let (questions, owners) = recheck_questions(mission, store, touched);
         if questions.is_empty() {
             return 0;
         }
@@ -27005,6 +27139,109 @@ mod tests {
             count_untried(&m, &store, &HashMap::new(), &HashMap::new()),
             1
         );
+    }
+
+    #[test]
+    fn the_type_constraint_is_appended_once_and_reused_when_stated() {
+        let mut m = mission_with(
+            "professional colleges in Catalonia",
+            &["located in Catalonia"],
+            &["name"],
+        );
+        m.entity_type = "professional colleges".into();
+        ensure_type_constraint(&mut m, false);
+        assert_eq!(m.type_constraint, None, "type_check off appends nothing");
+        assert_eq!(m.constraints.len(), 1);
+        ensure_type_constraint(&mut m, true);
+        assert_eq!(m.type_constraint, Some(1));
+        assert_eq!(m.constraints[1], "is one of the professional colleges");
+        assert_eq!(m.constraint_glosses.len(), 2);
+        ensure_type_constraint(&mut m, true);
+        assert_eq!(m.constraints.len(), 2, "never appended twice");
+        // The parse's own singular wording is recorded, not duplicated.
+        let mut m = mission_with(
+            "colleges",
+            &["is a professional college", "in Aragón"],
+            &["name"],
+        );
+        m.entity_type = "professional colleges".into();
+        ensure_type_constraint(&mut m, true);
+        assert_eq!((m.type_constraint, m.constraints.len()), (Some(0), 2));
+        // A constraint that states the type and a criterion is not the type.
+        let mut m = mission_with(
+            "colleges",
+            &["is a professional college that will hold elections in 2027"],
+            &["name", "election_year"],
+        );
+        m.entity_type = "professional colleges".into();
+        ensure_type_constraint(&mut m, true);
+        assert_eq!((m.type_constraint, m.constraints.len()), (Some(1), 2));
+        let mut r = Record::default();
+        r.fields.insert("name".into(), "Col·legi".into());
+        r.fields.insert("election_year".into(), "2027".into());
+        let store: BTreeMap<String, Record> = [("k".to_string(), r)].into();
+        let (_, owners) = recheck_questions(&m, &store, &["k".to_string()]);
+        assert_eq!(owners.len(), 1, "the criterion is still re-checked");
+        // No entity type, no check.
+        let mut m = mission_with("things", &[], &["name"]);
+        ensure_type_constraint(&mut m, true);
+        assert_eq!(m.type_constraint, None);
+    }
+
+    #[test]
+    fn the_type_gloss_names_no_excluded_kind() {
+        for et in ["researchers", "companies", "professional colleges"] {
+            let g = type_gloss(et);
+            assert!(!g.contains("person") && !g.contains("company"), "{g}");
+            assert!(g.contains(et));
+        }
+    }
+
+    #[test]
+    fn the_type_constraint_is_listable_and_never_a_set() {
+        let mut m = mission_with("Decidim integrators", &["integrate Decidim"], &["name"]);
+        m.anchors = vec!["Decidim".into()];
+        m.entity_type = "Decidim integrators".into();
+        ensure_type_constraint(&mut m, true);
+        let t = m.type_constraint.unwrap();
+        let (_, qs, _) = listability_questions(&m);
+        assert!(!qs.contains_key(&format!("l{t}")) && !qs.contains_key(&format!("s{t}")));
+        assert!(qs.contains_key("l0"));
+        pin_type_listability(&mut m);
+        assert!(!m.unlistable_constraints[t]);
+        assert_eq!(m.set_defining[t], Some(false));
+        // Not asked over enriched facts.
+        let mut r = Record::default();
+        r.fields.insert("name".into(), "Acme".into());
+        let store: BTreeMap<String, Record> = [("acme".to_string(), r)].into();
+        let (qs, owners) = recheck_questions(&m, &store, &["acme".to_string()]);
+        assert_eq!(qs.len(), 1);
+        assert!(owners.iter().all(|(_, _, j)| *j != t));
+    }
+
+    #[test]
+    fn a_contradicted_type_excludes_and_an_unverified_type_waits() {
+        let mut m = mission_with("colleges", &["in Catalonia"], &["name", "email"]);
+        m.entity_type = "professional colleges".into();
+        ensure_type_constraint(&mut m, true);
+        use ConstraintVerdict::*;
+        assert!(type_contradicted(&m, &[Supports, Contradicts]));
+        assert!(!type_contradicted(&m, &[Contradicts, Supports]));
+        let row = |name: &str, t: ConstraintVerdict| {
+            let mut r = Record::default();
+            r.fields.insert("name".into(), name.into());
+            r.constraint_status = vec![Supports, t];
+            r
+        };
+        let store: BTreeMap<String, Record> = [
+            ("a".to_string(), row("ALBA BRUGUÉS", NotAddressed)),
+            ("b".to_string(), row("Col·legi de Metges", Supports)),
+        ]
+        .into();
+        let none = HashMap::new();
+        assert_eq!(count_untried(&m, &store, &none, &HashMap::new()), 1);
+        assert_eq!(count_enrichable(&m, &store, &none, &HashMap::new()), 2);
+        assert_eq!(enrich_order(&m, &store), ["b", "a"]);
     }
 
     /// Every key of the shared order, in turn.

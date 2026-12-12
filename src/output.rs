@@ -574,6 +574,7 @@ mod tests {
                 importance_constraints: Vec::new(),
                 ranked_by_importance: false,
                 term_question: false,
+                type_constraint: None,
                 pinned_fields: Vec::new(),
             },
             outcome: Outcome::Partial,

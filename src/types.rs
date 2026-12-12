@@ -233,6 +233,11 @@ pub struct Mission {
     /// audit): only then does an academic answer run the term check.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub term_question: bool,
+    /// Index of the constraint that states the entity type (`is one of the
+    /// {entity_type}`), checked per record like any other; `None` when the
+    /// type check is off or there is no entity type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_constraint: Option<usize>,
     /// The field names the caller fixed (option `fields`); a follow-up
     /// inherits them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1225,6 +1230,11 @@ pub struct Stats {
     /// Chunks of long documents screened past the answer cap (deep read).
     #[serde(default)]
     pub deep_read_chunks: usize,
+
+    /// Records excluded because their page contradicts the entity type (also
+    /// counted in `excluded_contradicted`).
+    #[serde(default)]
+    pub type_excluded: usize,
 }
 
 impl Stats {
