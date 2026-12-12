@@ -529,11 +529,20 @@ impl Obscura {
 /// the extension is how every public register names its documents, and the
 /// `%PDF` magic inside `fetch_pdf_bytes` is the real gate this hint feeds.
 fn is_pdf_url(url: &str) -> bool {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.path().rsplit('/').next().map(str::to_string))
-        .map(|last| last.to_ascii_lowercase().ends_with(".pdf"))
-        .unwrap_or(false)
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    // arXiv serves its PDFs at `/pdf/<id>` with no extension.
+    if u.host_str()
+        .is_some_and(|h| h.trim_start_matches("www.") == "arxiv.org")
+        && u.path().starts_with("/pdf/")
+    {
+        return true;
+    }
+    u.path()
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| last.to_ascii_lowercase().ends_with(".pdf"))
 }
 
 /// A PDF has no `<title>`; the filename is the closest thing and it is what
@@ -582,6 +591,92 @@ const PARALLEL_TIMEOUT: Duration = Duration::from_secs(20);
 /// The API serves at most 20 results per request.
 const PARALLEL_MAX_RESULTS: usize = 20;
 const PARALLEL_SNIPPET_CHARS: usize = 600;
+/// Excerpt budget per result on an academic answer run: kept per url as the
+/// fallback text of a paper whose page yields nothing.
+pub const ACADEMIC_EXCERPT_CHARS: usize = 4_000;
+
+/// Scholarly sites always in an academic answer run's source policy; the
+/// planner can add to them and never remove one.
+pub const ACADEMIC_CORE_DOMAINS: &[&str] = &[
+    "arxiv.org",
+    "openreview.net",
+    "aclanthology.org",
+    "proceedings.neurips.cc",
+    "proceedings.mlr.press",
+    "pubmed.ncbi.nlm.nih.gov",
+    "pmc.ncbi.nlm.nih.gov",
+    "europepmc.org",
+    "biorxiv.org",
+    "medrxiv.org",
+    "nature.com",
+    "science.org",
+    "sciencedirect.com",
+    "link.springer.com",
+    "onlinelibrary.wiley.com",
+    "dl.acm.org",
+    "ieeexplore.ieee.org",
+    "jstor.org",
+    "ssrn.com",
+    "eprint.iacr.org",
+    "nejm.org",
+    "thelancet.com",
+    "jamanetwork.com",
+    "bmj.com",
+    "cell.com",
+    "pnas.org",
+    "academic.oup.com",
+    "journals.aps.org",
+    "usenix.org",
+    "dblp.org",
+];
+
+/// What the Parallel lane sends on an academic answer run
+/// (`advanced_settings.source_policy`, docs.parallel.ai). Empty domains and
+/// no date send no policy but keep the academic excerpt size.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourcePolicy {
+    /// Bare hostnames; never a path prefix.
+    pub include_domains: Vec<String>,
+    /// `YYYY-MM-DD`, only when Jev confirmed it.
+    pub after_date: Option<String>,
+}
+
+impl SourcePolicy {
+    fn restricts(&self) -> bool {
+        !self.include_domains.is_empty() || self.after_date.is_some()
+    }
+
+    /// The cache's policy string: never empty, so academic searches never
+    /// share an entry with an open-web one.
+    pub fn cache_tag(&self) -> String {
+        let mut d = self.include_domains.clone();
+        d.sort();
+        format!(
+            "x{ACADEMIC_EXCERPT_CHARS}|{}|{}",
+            d.join(","),
+            self.after_date.as_deref().unwrap_or_default()
+        )
+    }
+
+    /// The fallbacks after a 4xx: the core list alone, then no restriction.
+    pub fn degrade_steps(&self) -> Vec<SourcePolicy> {
+        let mut steps = Vec::new();
+        let core = SourcePolicy {
+            include_domains: ACADEMIC_CORE_DOMAINS
+                .iter()
+                .map(|d| d.to_string())
+                .collect(),
+            after_date: None,
+        };
+        if self.restricts() && core != *self {
+            steps.push(core);
+        }
+        if self.restricts() {
+            steps.push(SourcePolicy::default());
+        }
+        steps
+    }
+}
 
 #[derive(Deserialize)]
 struct ParallelItem {
@@ -602,14 +697,38 @@ struct ParallelResponse {
 /// The request body for one query. No `objective`: it pulled results away
 /// from what each query targets. `max_results` only works inside
 /// `advanced_settings` (top level is a 422).
-fn parallel_body(query: &str, mode: &str, limit: usize) -> serde_json::Value {
+fn parallel_body(
+    query: &str,
+    mode: &str,
+    limit: usize,
+    policy: Option<&SourcePolicy>,
+) -> serde_json::Value {
     let max_results = limit.clamp(1, PARALLEL_MAX_RESULTS);
-    serde_json::json!({
+    let per_result = if policy.is_some() {
+        ACADEMIC_EXCERPT_CHARS
+    } else {
+        PARALLEL_SNIPPET_CHARS
+    };
+    let mut body = serde_json::json!({
         "search_queries": [query],
         "mode": mode,
-        "max_chars_total": (max_results * PARALLEL_SNIPPET_CHARS).max(1000),
+        "max_chars_total": (max_results * per_result).max(1000),
         "advanced_settings": { "max_results": max_results },
-    })
+    });
+    if let Some(p) = policy.filter(|p| p.restricts()) {
+        let mut sp = serde_json::Map::new();
+        if !p.include_domains.is_empty() {
+            sp.insert(
+                "include_domains".into(),
+                serde_json::json!(p.include_domains),
+            );
+        }
+        if let Some(d) = &p.after_date {
+            sp.insert("after_date".into(), serde_json::json!(d));
+        }
+        body["advanced_settings"]["source_policy"] = serde_json::Value::Object(sp);
+    }
+    body
 }
 
 /// Excerpts joined, whitespace collapsed, cut to the snippet budget.
@@ -625,7 +744,8 @@ fn parallel_snippet(excerpts: &[String]) -> String {
 }
 
 /// The results of a Parallel response body, in the API's relevance order.
-fn parse_parallel(body: &str, limit: usize) -> Result<Vec<Hit>> {
+/// `keep_excerpts` keeps each result's full excerpts beside its snippet.
+fn parse_parallel(body: &str, limit: usize, keep_excerpts: bool) -> Result<Vec<Hit>> {
     let parsed: ParallelResponse = serde_json::from_str(body).with_context(|| {
         format!(
             "parsing Parallel response: {}",
@@ -642,6 +762,15 @@ fn parse_parallel(body: &str, limit: usize) -> Result<Vec<Hit>> {
             url: i.url,
             snippet: parallel_snippet(&i.excerpts),
             engines: Vec::new(),
+            excerpt: if keep_excerpts {
+                i.excerpts
+                    .join("\n\n")
+                    .chars()
+                    .take(ACADEMIC_EXCERPT_CHARS)
+                    .collect()
+            } else {
+                String::new()
+            },
         })
         .collect())
 }
@@ -661,54 +790,129 @@ impl Parallel {
 
     /// Run several searches, one request each, concurrently. A failed query
     /// yields no hits; the batch logs one warning with the first failure.
-    pub async fn search_many(&self, queries: &[String], limit: usize) -> Vec<(String, Vec<Hit>)> {
+    ///
+    /// Queries a source policy got a 4xx for are re-sent down
+    /// `SourcePolicy::degrade_steps`; the policy that last answered is returned
+    /// when it differs, for later batches.
+    pub async fn search_many(
+        &self,
+        queries: &[String],
+        limit: usize,
+        policy: Option<&SourcePolicy>,
+    ) -> (Vec<(String, Vec<Hit>)>, Option<SourcePolicy>) {
+        let mut results = self.search_batch(queries, limit, policy).await;
+        let mut degraded: Option<SourcePolicy> = None;
+        let steps = policy.map(SourcePolicy::degrade_steps).unwrap_or_default();
+        for step in steps {
+            let rejected: Vec<String> = results
+                .iter()
+                .filter(|r| r.3.as_ref().is_some_and(|e| e.rejected))
+                .map(|r| r.1.clone())
+                .collect();
+            if rejected.is_empty() {
+                break;
+            }
+            tracing::warn!(
+                queries = rejected.len(),
+                domains = step.include_domains.len(),
+                "Parallel refused the source policy; re-sending with a narrower one"
+            );
+            let again = self.search_batch(&rejected, limit, Some(&step)).await;
+            for r in again {
+                if let Some(slot) = results.iter_mut().find(|s| s.1 == r.1) {
+                    *slot = r;
+                }
+            }
+            degraded = Some(step);
+        }
+        let failed = results.iter().filter(|r| r.3.is_some()).count();
+        if let Some(first) = results.iter().find_map(|r| r.3.as_ref()) {
+            tracing::warn!(failed, queries = queries.len(), error = %first.message, "parallel search failed");
+        }
+        (
+            results.into_iter().map(|(_, q, h, _)| (q, h)).collect(),
+            degraded,
+        )
+    }
+
+    async fn search_batch(
+        &self,
+        queries: &[String],
+        limit: usize,
+        policy: Option<&SourcePolicy>,
+    ) -> Vec<(usize, String, Vec<Hit>, Option<ParallelError>)> {
         use futures::stream::{self, StreamExt};
 
-        let mut results: Vec<(usize, String, Vec<Hit>, Option<String>)> =
+        let mut results: Vec<(usize, String, Vec<Hit>, Option<ParallelError>)> =
             stream::iter(queries.iter().cloned().enumerate())
                 .map(|(idx, q)| async move {
-                    match self.search_one(&q, limit).await {
+                    match self.search_one(&q, limit, policy).await {
                         Ok(hits) => (idx, q, hits, None),
-                        Err(e) => (idx, q, Vec::new(), Some(e.to_string())),
+                        Err(e) => (idx, q, Vec::new(), Some(e)),
                     }
                 })
                 .buffer_unordered(self.concurrency)
                 .collect()
                 .await;
         results.sort_by_key(|(i, ..)| *i);
-        let failed = results.iter().filter(|r| r.3.is_some()).count();
-        if let Some(first) = results.iter().find_map(|r| r.3.as_deref()) {
-            tracing::warn!(failed, queries = queries.len(), error = %first, "parallel search failed");
-        }
-        results.into_iter().map(|(_, q, h, _)| (q, h)).collect()
+        results
     }
 
     /// One query, retried once after a short pause on 5xx or 429.
-    async fn search_one(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
+    async fn search_one(
+        &self,
+        query: &str,
+        limit: usize,
+        policy: Option<&SourcePolicy>,
+    ) -> std::result::Result<Vec<Hit>, ParallelError> {
         let mut attempt = 0;
         loop {
             let resp = self
                 .http
                 .post("https://api.parallel.ai/v1/search")
                 .header("x-api-key", &self.key)
-                .json(&parallel_body(query, &self.mode, limit))
+                .json(&parallel_body(query, &self.mode, limit, policy))
                 .send()
                 .await
-                .context("sending Parallel request")?;
+                .map_err(|e| ParallelError::other(format!("sending Parallel request: {e}")))?;
             let status = resp.status();
-            let raw = resp.text().await.context("reading Parallel response")?;
+            let raw = resp
+                .text()
+                .await
+                .map_err(|e| ParallelError::other(format!("reading Parallel response: {e}")))?;
             if status.is_success() {
-                return parse_parallel(&raw, limit);
+                return parse_parallel(&raw, limit, policy.is_some())
+                    .map_err(|e| ParallelError::other(e.to_string()));
             }
             if attempt == 0 && (status.is_server_error() || status.as_u16() == 429) {
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(1500)).await;
                 continue;
             }
-            bail!(
-                "parallel returned HTTP {status}: {}",
-                raw.chars().take(200).collect::<String>()
-            );
+            return Err(ParallelError {
+                // A 4xx other than throttling is a refusal of the request body.
+                rejected: status.is_client_error() && status.as_u16() != 429,
+                message: format!(
+                    "parallel returned HTTP {status}: {}",
+                    raw.chars().take(200).collect::<String>()
+                ),
+            });
+        }
+    }
+}
+
+/// A failed Parallel query; `rejected` marks a 4xx refusal of the body.
+#[derive(Debug, Clone)]
+struct ParallelError {
+    rejected: bool,
+    message: String,
+}
+
+impl ParallelError {
+    fn other(message: String) -> Self {
+        Self {
+            rejected: false,
+            message,
         }
     }
 }
@@ -768,11 +972,17 @@ impl SearchLane {
         }
     }
 
-    /// Run every query on this lane, tagging each hit with the lane id.
-    pub async fn search(&self, queries: &[String], limit: usize) -> Vec<(String, Vec<Hit>)> {
-        let mut out = match &self.engine {
-            LaneEngine::Ddg(o) => o.search_many(queries, limit).await,
-            LaneEngine::Parallel(s) => s.search_many(queries, limit).await,
+    /// Run every query on this lane, tagging each hit with the lane id. Only
+    /// Parallel applies a source policy; it returns the policy it degraded to.
+    pub async fn search(
+        &self,
+        queries: &[String],
+        limit: usize,
+        policy: Option<&SourcePolicy>,
+    ) -> (Vec<(String, Vec<Hit>)>, Option<SourcePolicy>) {
+        let (mut out, degraded) = match &self.engine {
+            LaneEngine::Ddg(o) => (o.search_many(queries, limit).await, None),
+            LaneEngine::Parallel(s) => s.search_many(queries, limit, policy).await,
         };
         for (_, hits) in out.iter_mut() {
             for h in hits.iter_mut() {
@@ -781,7 +991,15 @@ impl SearchLane {
                 }
             }
         }
-        out
+        (out, degraded)
+    }
+
+    /// The cache policy string of a batch on this lane.
+    fn cache_tag(&self, policy: Option<&SourcePolicy>) -> String {
+        match (&self.engine, policy) {
+            (LaneEngine::Parallel(_), Some(p)) => p.cache_tag(),
+            _ => String::new(),
+        }
     }
 }
 
@@ -867,6 +1085,14 @@ pub struct Fetcher {
     /// Consecutive search batches that came back empty on every lane, even
     /// after their retry; sets how long the next retry waits.
     empty_streak: std::sync::atomic::AtomicUsize,
+    /// The academic answer run's source policy, read once per batch so a
+    /// batch never mixes policies. `None`: the open web, as before.
+    policy: std::sync::RwLock<Option<std::sync::Arc<SourcePolicy>>>,
+    /// Set when Parallel refused the policy and a narrower one is in use.
+    policy_degraded: std::sync::atomic::AtomicBool,
+    /// Academic answer runs: the empty-batch retry waits the first delay
+    /// only, since a narrow policy makes an honestly empty batch likelier.
+    short_retry: std::sync::atomic::AtomicBool,
 }
 
 /// Pauses before re-running a search batch that came back empty everywhere
@@ -889,6 +1115,9 @@ impl Fetcher {
             search_cache: None,
             lane_failures: std::sync::atomic::AtomicUsize::new(0),
             empty_streak: std::sync::atomic::AtomicUsize::new(0),
+            policy: std::sync::RwLock::new(None),
+            policy_degraded: std::sync::atomic::AtomicBool::new(false),
+            short_retry: std::sync::atomic::AtomicBool::new(false),
             http: reqwest::Client::builder()
                 .timeout(timeout)
                 // Sites serve very different markup to something that looks like a
@@ -913,6 +1142,28 @@ impl Fetcher {
     pub fn with_search_cache(mut self, cache: Option<crate::search_cache::SearchCache>) -> Self {
         self.search_cache = cache;
         self
+    }
+
+    /// Set or clear the source policy; takes effect from the next batch.
+    pub fn set_policy(&self, policy: Option<SourcePolicy>) {
+        if let Ok(mut p) = self.policy.write() {
+            *p = policy.map(std::sync::Arc::new);
+        }
+    }
+
+    pub fn policy(&self) -> Option<std::sync::Arc<SourcePolicy>> {
+        self.policy.read().ok().and_then(|p| p.clone())
+    }
+
+    /// Whether Parallel refused the policy and a narrower one replaced it.
+    pub fn policy_degraded(&self) -> bool {
+        self.policy_degraded
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_short_retry(&self, on: bool) {
+        self.short_retry
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Search every enabled lane concurrently and merge the results.
@@ -946,7 +1197,11 @@ impl Fetcher {
             }
             return first;
         }
-        let streak = self.empty_streak.load(Ordering::Relaxed);
+        let streak = if self.short_retry.load(Ordering::Relaxed) {
+            0
+        } else {
+            self.empty_streak.load(Ordering::Relaxed)
+        };
         let delay = EMPTY_BATCH_RETRY_DELAYS[streak.min(EMPTY_BATCH_RETRY_DELAYS.len() - 1)];
         tracing::info!(
             queries = queries.len(),
@@ -973,10 +1228,11 @@ impl Fetcher {
             return queries.iter().map(|q| (q.clone(), Vec::new())).collect();
         }
 
+        let policy = self.policy();
         let per_lane: Vec<Vec<(String, Vec<Hit>)>> = futures::future::join_all(
             self.lanes
                 .iter()
-                .map(|lane| self.run_lane(lane, queries, limit)),
+                .map(|lane| self.run_lane(lane, queries, limit, policy.as_deref())),
         )
         .await;
 
@@ -1005,14 +1261,16 @@ impl Fetcher {
         lane: &SearchLane,
         queries: &[String],
         limit: usize,
+        policy: Option<&SourcePolicy>,
     ) -> Vec<(String, Vec<Hit>)> {
         use std::collections::HashMap;
 
+        let tag = lane.cache_tag(policy);
         let mut cached: HashMap<&str, Vec<Hit>> = HashMap::new();
         let mut missing: Vec<String> = Vec::new();
         for q in queries {
             if let Some(cache) = &self.search_cache
-                && let Some(hits) = cache.get(lane.id, q, limit)
+                && let Some(hits) = cache.get_policy(lane.id, q, limit, &tag)
             {
                 cached.insert(q.as_str(), hits);
                 continue;
@@ -1025,14 +1283,24 @@ impl Fetcher {
         let mut fresh: HashMap<String, Vec<Hit>> = HashMap::new();
         if !missing.is_empty() {
             let budget = lane_budget(lane.deadline, missing.len(), lane.concurrency());
-            match tokio::time::timeout(budget, lane.search(&missing, limit)).await {
-                Ok(results) => {
+            match tokio::time::timeout(budget, lane.search(&missing, limit, policy)).await {
+                Ok((results, degraded)) => {
+                    // A degraded batch answered under another policy than its
+                    // tag says, so it is not cached; later batches use the new one.
+                    let degraded_now = degraded.is_some();
+                    if let Some(p) = degraded {
+                        self.policy_degraded
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.set_policy(Some(p));
+                    }
                     for (q, hits) in results {
-                        if let Some(cache) = &self.search_cache {
+                        if let Some(cache) = &self.search_cache
+                            && !degraded_now
+                        {
                             // Successful and non-empty only: an empty result
                             // is what a block looks like, and caching it would
                             // hold the failure for the whole TTL.
-                            cache.put(lane.id, &q, limit, &hits);
+                            cache.put_policy(lane.id, &q, limit, &tag, &hits);
                         }
                         fresh.insert(q, hits);
                     }
@@ -1888,6 +2156,9 @@ pub fn merge_hits(per_lane: Vec<Vec<Hit>>, limit: usize) -> Vec<Hit> {
                 if hit.snippet.len() > existing.snippet.len() {
                     existing.snippet = hit.snippet;
                 }
+                if hit.excerpt.len() > existing.excerpt.len() {
+                    existing.excerpt = hit.excerpt;
+                }
                 if existing.title.trim().is_empty() && !hit.title.trim().is_empty() {
                     existing.title = hit.title;
                 }
@@ -2433,6 +2704,14 @@ mod tests {
     }
 
     #[test]
+    fn is_pdf_url_reads_arxiv_pdf_paths_as_pdfs() {
+        assert!(is_pdf_url("https://arxiv.org/pdf/1706.03762"));
+        assert!(is_pdf_url("https://www.arxiv.org/pdf/1706.03762v7"));
+        assert!(!is_pdf_url("https://arxiv.org/abs/1706.03762"));
+        assert!(!is_pdf_url("https://example.org/pdf/1706.03762"));
+    }
+
+    #[test]
     fn is_pdf_url_judges_by_the_path_extension() {
         assert!(is_pdf_url(
             "https://www.cdti.es/sites/default/files/2024-12/resolucion.pdf"
@@ -2647,6 +2926,7 @@ mod tests {
             url: url.into(),
             snippet: snippet.into(),
             engines: vec![engine.to_string()],
+            excerpt: String::new(),
         }
     }
 
@@ -2666,10 +2946,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let cache = crate::search_cache::SearchCache::new(&dir, Duration::from_secs(600));
-        cache.put(
+        cache.put_policy(
             "parallel",
             "decidim partners",
             5,
+            "",
             &[hit("A", "https://a.example/", "s", "parallel")],
         );
 
@@ -2740,7 +3021,7 @@ mod tests {
             {{"url":"https://d.example/","title":"D","excerpts":["d"]}}],
             "session_id":"x","warnings":null}}"#
         );
-        let hits = parse_parallel(&body, 3).unwrap();
+        let hits = parse_parallel(&body, 3, false).unwrap();
         assert_eq!(hits.len(), 3, "empty url skipped, limit applied");
         assert_eq!(hits[0].url, "https://a.example/");
         assert_eq!(hits[0].snippet, "first line … second");
@@ -2756,29 +3037,187 @@ mod tests {
 
     #[test]
     fn parse_parallel_tolerates_empty_and_invalid() {
-        assert!(parse_parallel(r#"{"results":[]}"#, 10).unwrap().is_empty());
         assert!(
-            parse_parallel(r#"{"search_id":"s"}"#, 10)
+            parse_parallel(r#"{"results":[]}"#, 10, false)
                 .unwrap()
                 .is_empty()
         );
-        assert!(parse_parallel("not json", 10).is_err());
+        assert!(
+            parse_parallel(r#"{"search_id":"s"}"#, 10, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_parallel("not json", 10, false).is_err());
     }
 
     #[test]
     fn parallel_body_nests_and_clamps_max_results() {
-        let b = parallel_body("q", "fast", 50);
+        let b = parallel_body("q", "fast", 50, None);
         assert_eq!(b["search_queries"], serde_json::json!(["q"]));
         assert_eq!(b["mode"], "fast");
         assert_eq!(b["advanced_settings"]["max_results"], 20);
         assert_eq!(b["max_chars_total"], 12000, "from the clamped count");
         assert!(b.get("max_results").is_none(), "top level is a 422");
         assert!(b.get("objective").is_none());
-        let b = parallel_body("q", "turbo", 0);
+        let b = parallel_body("q", "turbo", 0, None);
         assert_eq!(b["mode"], "turbo");
         assert_eq!(b["advanced_settings"]["max_results"], 1);
         assert_eq!(b["max_chars_total"], 1000, "floor");
-        assert_eq!(parallel_body("q", "fast", 8)["max_chars_total"], 4800);
+        assert_eq!(parallel_body("q", "fast", 8, None)["max_chars_total"], 4800);
+    }
+
+    #[test]
+    fn a_source_policy_rides_in_advanced_settings_and_none_changes_nothing() {
+        // Without a policy the body is exactly the open-web one.
+        assert_eq!(
+            parallel_body("q", "fast", 8, None),
+            serde_json::json!({
+                "search_queries": ["q"],
+                "mode": "fast",
+                "max_chars_total": 4800,
+                "advanced_settings": {"max_results": 8},
+            })
+        );
+        let p = SourcePolicy {
+            include_domains: vec!["arxiv.org".into(), "nejm.org".into()],
+            after_date: Some("2011-01-01".into()),
+        };
+        let b = parallel_body("q", "fast", 8, Some(&p));
+        assert_eq!(
+            b["advanced_settings"]["source_policy"],
+            serde_json::json!({"include_domains": ["arxiv.org", "nejm.org"], "after_date": "2011-01-01"})
+        );
+        assert_eq!(b["advanced_settings"]["max_results"], 8);
+        assert_eq!(b["max_chars_total"], 8 * ACADEMIC_EXCERPT_CHARS);
+        assert!(b.get("source_policy").is_none(), "nested, not top level");
+        // An unconfirmed date is omitted; an unrestricted policy sends none.
+        let no_date = SourcePolicy {
+            after_date: None,
+            ..p.clone()
+        };
+        let b = parallel_body("q", "fast", 8, Some(&no_date));
+        assert!(
+            b["advanced_settings"]["source_policy"]
+                .get("after_date")
+                .is_none()
+        );
+        let open = parallel_body("q", "fast", 8, Some(&SourcePolicy::default()));
+        assert!(open["advanced_settings"].get("source_policy").is_none());
+        assert_eq!(open["max_chars_total"], 8 * ACADEMIC_EXCERPT_CHARS);
+    }
+
+    #[test]
+    fn a_refused_policy_degrades_to_the_core_list_then_to_none() {
+        let core: Vec<String> = ACADEMIC_CORE_DOMAINS
+            .iter()
+            .map(|d| d.to_string())
+            .collect();
+        let mut wide = core.clone();
+        wide.push("econometricsociety.org".into());
+        let p = SourcePolicy {
+            include_domains: wide,
+            after_date: Some("2018-01-01".into()),
+        };
+        let steps = p.degrade_steps();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].include_domains, core);
+        assert_eq!(steps[0].after_date, None);
+        assert_eq!(steps[1], SourcePolicy::default());
+        // Already the core list: straight to none; nothing restricted: no steps.
+        let c = SourcePolicy {
+            include_domains: core,
+            after_date: None,
+        };
+        assert_eq!(c.degrade_steps(), vec![SourcePolicy::default()]);
+        assert!(SourcePolicy::default().degrade_steps().is_empty());
+    }
+
+    #[test]
+    fn the_cache_tag_separates_policies_and_sorts_domains() {
+        let a = SourcePolicy {
+            include_domains: vec!["nejm.org".into(), "arxiv.org".into()],
+            after_date: Some("2011-01-01".into()),
+        };
+        let b = SourcePolicy {
+            include_domains: vec!["arxiv.org".into(), "nejm.org".into()],
+            after_date: Some("2011-01-01".into()),
+        };
+        assert_eq!(a.cache_tag(), b.cache_tag());
+        assert_eq!(a.cache_tag(), "x4000|arxiv.org,nejm.org|2011-01-01");
+        assert!(!SourcePolicy::default().cache_tag().is_empty());
+        install_crypto();
+        let parallel = Parallel::new("k".into(), "fast".into()).unwrap();
+        let lane = SearchLane::parallel(parallel, DEFAULT_LANE_DEADLINE);
+        assert_eq!(lane.cache_tag(None), "", "no policy: the open-web key");
+        assert_eq!(lane.cache_tag(Some(&a)), a.cache_tag());
+    }
+
+    #[tokio::test]
+    async fn a_policy_batch_reads_only_its_own_cache_entries() {
+        install_crypto();
+        let dir = std::env::temp_dir().join(format!(
+            "webscout-policy-lane-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let cache = crate::search_cache::SearchCache::new(&dir, Duration::from_secs(600));
+        let p = SourcePolicy {
+            include_domains: vec!["arxiv.org".into()],
+            after_date: None,
+        };
+        cache.put_policy(
+            "parallel",
+            "q",
+            5,
+            "",
+            &[hit("open", "https://open.example/", "s", "parallel")],
+        );
+        cache.put_policy(
+            "parallel",
+            "q",
+            5,
+            &p.cache_tag(),
+            &[hit("paper", "https://arxiv.org/abs/1", "s", "parallel")],
+        );
+        let parallel = Parallel::new("test-key".into(), "fast".into()).unwrap();
+        let fetcher = Fetcher::new(test_backend(), Duration::from_secs(1))
+            .unwrap()
+            .with_lanes(vec![SearchLane::parallel(
+                parallel,
+                Duration::from_millis(50),
+            )])
+            .with_search_cache(Some(cache));
+        fetcher.set_policy(Some(p.clone()));
+        assert_eq!(fetcher.policy().as_deref(), Some(&p));
+        let out = fetcher.search_many(&["q".to_string()], 5).await;
+        assert_eq!(out[0].1[0].url, "https://arxiv.org/abs/1");
+        fetcher.set_policy(None);
+        let out = fetcher.search_many(&["q".to_string()], 5).await;
+        assert_eq!(out[0].1[0].url, "https://open.example/");
+        assert!(!fetcher.policy_degraded());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excerpts_are_kept_only_when_asked() {
+        let long = "w ".repeat(3000);
+        let body = format!(
+            r#"{{"results":[{{"url":"https://a.example/","title":"A","excerpts":["{long}","tail"]}}]}}"#
+        );
+        let plain = parse_parallel(&body, 5, false).unwrap();
+        assert_eq!(plain[0].excerpt, "");
+        let kept = parse_parallel(&body, 5, true).unwrap();
+        assert_eq!(kept[0].excerpt.chars().count(), ACADEMIC_EXCERPT_CHARS);
+        assert_eq!(kept[0].snippet.chars().count(), PARALLEL_SNIPPET_CHARS + 1);
+        // Merging two lanes keeps the longer excerpt.
+        let mut a = hit("A", "https://a.example/", "s", "parallel");
+        a.excerpt = "long excerpt".into();
+        let b = hit("A", "https://a.example/", "s", "ddg");
+        let merged = merge_hits(vec![vec![b], vec![a]], 5);
+        assert_eq!(merged[0].excerpt, "long excerpt");
     }
 
     #[test]

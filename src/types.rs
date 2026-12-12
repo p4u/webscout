@@ -276,6 +276,10 @@ pub struct Hit {
     /// tiebreak. Empty on hits from a backend that does not report it.
     #[serde(default)]
     pub engines: Vec<String>,
+    /// Academic runs: the engine's full excerpts of the page, kept for a
+    /// paper whose own page yields nothing. Empty everywhere else.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub excerpt: String,
 }
 
 impl Hit {
