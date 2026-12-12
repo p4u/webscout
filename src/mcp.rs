@@ -131,6 +131,14 @@ impl McpState {
         self.token.as_deref()
     }
 
+    /// Why search `id` cannot be followed up, when it is an MCP search that
+    /// has not finished; `None` for a finished or unknown one.
+    pub(crate) fn parent_refusal(&self, id: &str) -> Option<crate::thread::ParentRefusal> {
+        let job = self.find(id)?;
+        let status = job.state.lock().ok()?.status;
+        refusal_for(status)
+    }
+
     pub(crate) fn running(&self) -> usize {
         self.jobs
             .lock()
@@ -167,6 +175,16 @@ enum Status {
     Finished,
     Failed,
     Cancelled,
+}
+
+/// Only a finished search can be a follow-up's parent.
+fn refusal_for(status: Status) -> Option<crate::thread::ParentRefusal> {
+    use crate::thread::ParentRefusal;
+    match status {
+        Status::Running => Some(ParentRefusal::Running),
+        Status::Failed | Status::Cancelled => Some(ParentRefusal::DidNotFinish),
+        Status::Finished => None,
+    }
 }
 
 impl Status {
@@ -1414,6 +1432,16 @@ mod tests {
             json!(["quick", "standard", "thorough"])
         );
         assert!(props["max_rounds"]["anyOf"].is_array());
+    }
+
+    #[test]
+    fn only_a_finished_search_can_be_followed_up() {
+        use crate::thread::ParentRefusal as R;
+        assert_eq!(refusal_for(Status::Running), Some(R::Running));
+        assert_eq!(refusal_for(Status::Failed), Some(R::DidNotFinish));
+        assert_eq!(refusal_for(Status::Cancelled), Some(R::DidNotFinish));
+        assert_eq!(refusal_for(Status::Finished), None);
+        assert_eq!(McpState::new(None, 4).parent_refusal("nope"), None);
     }
 
     #[test]

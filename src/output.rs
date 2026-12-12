@@ -206,9 +206,26 @@ pub fn markdown_body(report: &ScoutReport) -> String {
     }
 }
 
+/// The line under a follow-up's title: what the run actually answered.
+fn follow_up_line(report: &ScoutReport) -> Option<String> {
+    report
+        .follow_up
+        .as_ref()
+        .map(|f| format!("Asked as a follow-up; answered as: {}", f.standalone))
+}
+
+/// A source that is webscout's own earlier list (a relative download path):
+/// shown as text, since it is no link outside the server's own UI.
+fn is_own_list(url: &str) -> bool {
+    url.starts_with("/api/runs/")
+}
+
 fn render_markdown(report: &ScoutReport) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "# {}\n", report.query);
+    if let Some(line) = follow_up_line(report) {
+        let _ = writeln!(s, "*{line}*\n");
+    }
     let _ = writeln!(
         s,
         "**{}** — {}\n",
@@ -228,6 +245,17 @@ fn render_markdown(report: &ScoutReport) -> String {
         if !report.evidence.is_empty() {
             let _ = writeln!(s, "## Sources\n");
             for (i, p) in report.evidence.iter().enumerate() {
+                if is_own_list(&p.url) {
+                    let _ = writeln!(
+                        s,
+                        "{}. {} ({}) — supports {:.2}",
+                        i + 1,
+                        p.title,
+                        p.url,
+                        p.supports
+                    );
+                    continue;
+                }
                 let _ = writeln!(
                     s,
                     "{}. [{}]({}) — supports {:.2}",
@@ -271,6 +299,9 @@ fn render_terminal(report: &ScoutReport) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "\n{}", "=".repeat(78));
     let _ = writeln!(s, "{}", report.query);
+    if let Some(line) = follow_up_line(report) {
+        let _ = writeln!(s, "{line}");
+    }
     let _ = writeln!(s, "{}", "=".repeat(78));
     let _ = writeln!(
         s,
@@ -676,6 +707,48 @@ mod tests {
         assert!(out.contains("10 discovered"), "got: {out}");
         assert!(out.contains("5 enriched"), "got: {out}");
         assert!(out.contains("Links followed: 3"), "got: {out}");
+    }
+
+    #[test]
+    fn a_follow_up_says_how_it_was_read_and_list_sources_are_not_links() {
+        let mut r = sample_marked_answer();
+        r.query = "and since when?".into();
+        r.follow_up = Some(FollowUp {
+            of: "t1".into(),
+            question: "and since when?".into(),
+            standalone: "Since when has the show aired?".into(),
+        });
+        r.evidence = vec![Passage {
+            url: "/api/runs/t0/download?format=csv#rows-1-25".into(),
+            title: "Earlier list, rows 1-25 of 40: shows (request_id t0)".into(),
+            text: "x".into(),
+            supports: 0.9,
+            injection: 0.0,
+            currency: 1.0,
+            part_support: vec![],
+        }];
+        let md = render(&r, Format::Markdown).unwrap();
+        assert!(md.starts_with("# and since when?\n"), "{md}");
+        assert!(
+            md.contains("Asked as a follow-up; answered as: Since when has the show aired?"),
+            "{md}"
+        );
+        assert!(
+            !md.contains("](/api/runs/"),
+            "a list source is text, not a link: {md}"
+        );
+        assert!(
+            md.contains("/api/runs/t0/download?format=csv#rows-1-25"),
+            "{md}"
+        );
+        let term = render(&r, Format::Terminal).unwrap();
+        assert!(
+            term.contains("Asked as a follow-up; answered as: Since when has the show aired?"),
+            "{term}"
+        );
+        // A plain run prints no such line.
+        let plain = render(&sample_marked_answer(), Format::Markdown).unwrap();
+        assert!(!plain.contains("Asked as a follow-up"));
     }
 
     /// An answer report whose second sentence was marked by the per-claim check.
