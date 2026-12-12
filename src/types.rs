@@ -290,9 +290,23 @@ impl Mission {
     /// returned the five comparison dimensions and every record came out a
     /// loose page fragment — one per column, duplicated per language).
     pub fn needs_identity_field(fields: &[String]) -> bool {
-        !fields
-            .iter()
-            .any(|f| Self::ENTITY_NAMES.contains(&f.to_lowercase().as_str()))
+        !fields.iter().any(|f| Self::is_entity_name(f))
+    }
+
+    /// True when `field` is one of `ENTITY_NAMES`, case-insensitively.
+    pub fn is_entity_name(field: &str) -> bool {
+        Self::ENTITY_NAMES.contains(&field.to_lowercase().as_str())
+    }
+
+    /// The `entity_field` a parse stores. An answer's subject field must name
+    /// the subject: a profile question's first field (its website) fell back
+    /// here and was never judged as a part.
+    pub fn stored_entity_field(kind: MissionKind, picked: &str) -> String {
+        if kind == MissionKind::Answer && !Self::is_entity_name(picked) {
+            String::new()
+        } else {
+            picked.to_string()
+        }
     }
 }
 
@@ -1587,6 +1601,22 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert!(!Mission::needs_identity_field(&ayto));
+    }
+
+    #[test]
+    fn an_answer_stores_its_entity_field_only_when_it_names_the_subject() {
+        assert_eq!(
+            Mission::stored_entity_field(MissionKind::Answer, "official_website"),
+            ""
+        );
+        assert_eq!(
+            Mission::stored_entity_field(MissionKind::Answer, "Name"),
+            "Name"
+        );
+        assert_eq!(
+            Mission::stored_entity_field(MissionKind::Harvest, "official_website"),
+            "official_website"
+        );
     }
 
     #[test]

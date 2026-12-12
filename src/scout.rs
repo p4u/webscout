@@ -3403,7 +3403,8 @@ fn triage_question_cost(i: usize) -> usize {
 /// item is the point: the limit is on the request, so the request is what must be
 /// measured.
 /// The separately-asked parts of an answer mission: every requested field
-/// except the one that names the subject.
+/// except the one that names the subject (an `ENTITY_NAMES` field). A
+/// one-field mission has none: the holistic `answered` noul judges it.
 ///
 /// An answer mission is not always one fact. "When was ElGamal presented as
 /// a paper, and provide the link to the paper" parses to
@@ -3414,15 +3415,18 @@ fn triage_question_cost(i: usize) -> usize {
 /// fields are already the parse's own statement of what was asked, so they
 /// are the parts; nothing new is inferred.
 fn answer_parts(mission: &Mission) -> Vec<String> {
-    let entity = if mission.entity_field.is_empty() {
-        mission.fields.first().map(String::as_str).unwrap_or("")
-    } else {
-        mission.entity_field.as_str()
+    if mission.fields.len() < 2 {
+        return Vec::new();
+    }
+    // Never the first field by default: a profile's website fell back to
+    // the subject and was never judged (2026-12-12, CRM profile runs).
+    let names_subject = |f: &str| {
+        !mission.entity_field.is_empty() && f == mission.entity_field && Mission::is_entity_name(f)
     };
     mission
         .fields
         .iter()
-        .filter(|f| f.as_str() != entity)
+        .filter(|f| !names_subject(f))
         .cloned()
         .collect()
 }
@@ -7299,13 +7303,14 @@ impl Scout {
             fields.insert(0, "name".to_string());
         }
 
-        let entity_field = Mission::pick_entity_field(&fields);
+        let picked = Mission::pick_entity_field(&fields);
         // F3: drop fields the request never asked for. Live evidence: a
         // "list of Decidim integrators" request came back with fields =
         // ["name","type","location","website"], none of which the user
         // mentioned. `guard_fields` keeps the entity field and any field
         // whose keywords appear in the request.
-        let fields = guard_fields(query, &fields, &entity_field);
+        let fields = guard_fields(query, &fields, &picked);
+        let entity_field = Mission::stored_entity_field(kind, &picked);
         // Anchors: keep only tokens that actually appear in the request
         // (accent/case-insensitive substring). Measured: both Qwen and Gemma
         // invented plausible-sounding anchor names from background knowledge
@@ -7763,10 +7768,11 @@ impl Scout {
         if kind == MissionKind::Harvest && fields.is_empty() {
             fields.push("name".to_string());
         }
-        let entity_field = Mission::pick_entity_field(&fields);
+        let picked = Mission::pick_entity_field(&fields);
         // F3: same fields guard as parse_mission — a reparse can also
         // propose fields the request never asked for.
-        let fields = guard_fields(query, &fields, &entity_field);
+        let fields = guard_fields(query, &fields, &picked);
+        let entity_field = Mission::stored_entity_field(kind, &picked);
         let mut anchors = filter_anchors_verbatim(query, &parsed.anchors);
         if anchors.is_empty() {
             anchors = extract_anchor_fallbacks(query);
@@ -22025,6 +22031,23 @@ mod tests {
         assert_eq!(answered_across_parts(0.73, &[]), 0.73);
         let single = mission_with("Vodafone CEO", &[], &["name"]);
         assert!(answer_parts(&single).is_empty());
+        let single = mission_with("Vodafone phone", &[], &["phone_number"]);
+        assert!(answer_parts(&single).is_empty());
+    }
+
+    /// A profile's first field is a judged part unless it names the subject.
+    #[test]
+    fn a_profile_website_is_a_judged_part() {
+        let fields = ["official_website", "general_contact_email"];
+        let mut m = mission_with("CEESG profile", &[], &fields);
+        m.entity_field = Mission::stored_entity_field(MissionKind::Answer, &m.entity_field);
+        assert_eq!(m.entity_field, "");
+        assert_eq!(answer_parts(&m), fields);
+        // A stored mission from before the change (website as entity_field).
+        m.entity_field = "official_website".into();
+        assert_eq!(answer_parts(&m), fields);
+        let m = mission_with("old", &[], &["predecessor", "headquarters_address"]);
+        assert_eq!(answer_parts(&m), ["predecessor", "headquarters_address"]);
     }
 
     /// Only records whose source is the other-set page, and only those no
