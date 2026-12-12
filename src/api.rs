@@ -37,7 +37,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::browser::{Backend, Fetcher, Obscura, Parallel, SearchLane};
-use crate::config::{Credentials, SearchEngines, Tunables, default_fetch_concurrency};
+use crate::config::{
+    AcademicMode, Credentials, SearchEngines, Tunables, default_fetch_concurrency,
+};
 use crate::llm::{Llm, LlmUsage, ThinkingControl};
 use crate::output::{self, Format};
 use crate::scout::Scout;
@@ -449,6 +451,7 @@ pub const FORMATS: [&str; 4] = ["markdown", "json", "csv", "jsonl"];
 const PRESETS: [&str; 3] = ["quick", "standard", "thorough"];
 const ENGINES: [&str; 3] = ["auto", "ddg", "parallel"];
 const THINKING: [&str; 5] = ["auto", "openrouter", "vllm", "effort", "off"];
+const ACADEMIC: [&str; 3] = ["auto", "on", "off"];
 
 /// The whole settable surface, generated from the defaults the code actually uses.
 ///
@@ -485,6 +488,16 @@ pub fn catalogue() -> Vec<OptionGroup> {
                         "markdown",
                         &FORMATS,
                         "How the result is shown and downloaded. Formatted text suits most people; CSV opens in a spreadsheet and is meant for lists.",
+                    )
+                },
+                OptionSpec {
+                    value_labels: Some(vec!["Automatic", "On", "Off"]),
+                    ..enum_opt(
+                        "academic",
+                        "Academic mode",
+                        AcademicMode::Auto.as_str(),
+                        &ACADEMIC,
+                        "Search scholarly sources (papers, preprints, journals) and show each paper's year, venue and citations. Automatic turns it on when the question is about research literature.",
                     )
                 },
             ],
@@ -761,6 +774,8 @@ pub struct RunOptions {
     pub extract_model: Option<String>,
     pub thinking_control: Option<ThinkingControl>,
     pub planner_thinking_control: Option<ThinkingControl>,
+    /// `None` means "whatever the server was started with" (`--academic`).
+    pub academic: Option<AcademicMode>,
 }
 
 impl Default for RunOptions {
@@ -779,6 +794,7 @@ impl Default for RunOptions {
             extract_model: None,
             thinking_control: None,
             planner_thinking_control: None,
+            academic: None,
         }
     }
 }
@@ -868,6 +884,10 @@ fn parse_engines(s: &str) -> Option<SearchEngines> {
     <SearchEngines as clap::ValueEnum>::from_str(s, false).ok()
 }
 
+fn parse_academic(s: &str) -> Option<AcademicMode> {
+    <AcademicMode as clap::ValueEnum>::from_str(s, false).ok()
+}
+
 fn parse_format(s: &str) -> Option<Format> {
     <Format as clap::ValueEnum>::from_str(s, false).ok()
 }
@@ -924,6 +944,13 @@ impl RunOptions {
                     let s = want_enum(spec, v)?;
                     out.format = parse_format(&s)
                         .ok_or_else(|| format!("option \"format\" has no such format: \"{s}\""))?;
+                }
+                "academic" => {
+                    let s = want_enum(spec, v)?;
+                    out.academic =
+                        Some(parse_academic(&s).ok_or_else(|| {
+                            format!("option \"academic\" has no such mode: \"{s}\"")
+                        })?);
                 }
                 "search_engines" => {
                     let s = want_enum(spec, v)?;
@@ -1176,6 +1203,8 @@ pub struct AppState {
     pub thinking_control: ThinkingControl,
     pub planner_thinking_control: ThinkingControl,
     pub fetch_concurrency: usize,
+    /// Academic mode for a request that does not set it (`--academic`).
+    pub academic: AcademicMode,
     runs: Mutex<RunStore>,
     /// The `/mcp` endpoint's token and searches. Disabled unless a token is set.
     pub mcp: crate::mcp::McpState,
@@ -1215,6 +1244,7 @@ impl AppState {
             thinking_control,
             planner_thinking_control,
             fetch_concurrency,
+            academic: AcademicMode::Auto,
             runs: Mutex::new(RunStore::default()),
             mcp: crate::mcp::McpState::new(None, crate::mcp::DEFAULT_MAX_RUNNING),
             ui_dir: None,
@@ -1224,6 +1254,17 @@ impl AppState {
             ui_in_flight: AtomicUsize::new(0),
             started_at: unix_now(),
         }
+    }
+
+    /// The academic mode of a request that names none; `off` is the rollback.
+    pub fn with_academic(mut self, mode: AcademicMode) -> Self {
+        self.academic = mode;
+        self
+    }
+
+    /// A request's academic mode: its own option, else the server's.
+    fn academic_for(&self, opts: &RunOptions) -> AcademicMode {
+        opts.academic.unwrap_or(self.academic)
     }
 
     /// Serve the built UI from `dir` (see `ui_static`).
@@ -1331,7 +1372,8 @@ impl AppState {
         opts: &RunOptions,
         tx: tokio::sync::mpsc::Sender<ProgressEvent>,
     ) -> Result<Scout> {
-        let tune = opts.tune.clone();
+        let mut tune = opts.tune.clone();
+        tune.academic = self.academic_for(opts);
         let fetch_concurrency = opts
             .fetch_concurrency
             .unwrap_or(self.fetch_concurrency)
@@ -2682,6 +2724,35 @@ mod tests {
     }
 
     #[test]
+    fn academic_option_parses_and_falls_back_to_the_server() {
+        let o = RunOptions::from_map(&opts(&[("academic", json!("on"))])).unwrap();
+        assert_eq!(o.academic, Some(AcademicMode::On));
+        let o = RunOptions::from_map(&opts(&[("academic", json!("off"))])).unwrap();
+        assert_eq!(o.academic, Some(AcademicMode::Off));
+        let err = RunOptions::from_map(&opts(&[("academic", json!("maybe"))])).unwrap_err();
+        assert!(err.contains("academic"), "{err}");
+        // Not sent: the server's `--academic` decides, so `off` there rolls it back.
+        let unset = RunOptions::from_map(&Map::new()).unwrap();
+        assert_eq!(unset.academic, None);
+        let state = Arc::try_unwrap(test_state())
+            .ok()
+            .expect("sole owner")
+            .with_academic(AcademicMode::Off);
+        assert_eq!(state.academic_for(&unset), AcademicMode::Off);
+        let on = RunOptions::from_map(&opts(&[("academic", json!("on"))])).unwrap();
+        assert_eq!(state.academic_for(&on), AcademicMode::On);
+        // Advertised in the basic group, default auto.
+        let spec = &spec_index()["academic"];
+        assert_eq!(spec.default, json!("auto"));
+        assert!(
+            catalogue()
+                .iter()
+                .find(|g| g.id == "basic")
+                .is_some_and(|g| g.options.iter().any(|o| o.name == "academic"))
+        );
+    }
+
+    #[test]
     fn fetch_concurrency_falls_back_to_the_servers_choice() {
         let o = RunOptions::from_map(&Map::new()).unwrap();
         assert_eq!(o.fetch_concurrency, None);
@@ -2981,6 +3052,7 @@ mod tests {
                 parallel_key: None,
                 parallel_mode: "fast".into(),
                 llm_zdr: true,
+                openalex_key: None,
             },
             None,
             SearchEngines::Auto,
@@ -3530,6 +3602,7 @@ mod tests {
             stats: Default::default(),
             follow_up: None,
             run_date: Some("2026-12-12".into()),
+            papers: Default::default(),
         }
     }
 
@@ -3693,6 +3766,7 @@ mod tests {
             stats: Default::default(),
             follow_up: None,
             run_date: None,
+            papers: Default::default(),
         };
         state.store_run("abc123-0".into(), render_all(&report));
         assert!(dir.join("reports/abc123-0.json").exists());

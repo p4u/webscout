@@ -187,6 +187,21 @@ pub struct Mission {
     /// extra question per chunk and so is not paid for timeless questions.
     #[serde(default)]
     pub time_sensitive: bool,
+
+    /// About scholarly literature: Jev's `academic` noul at parse time, or the
+    /// `academic` option when it is `on`/`off`. Switches on academic mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub academic: bool,
+
+    /// An academic harvest whose items are publications (Jev, harvest start):
+    /// its bibliographic fields come from OpenAlex, never from web enrichment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paper_list: bool,
+
+    /// The request asks for retracted papers to be included (Jev); otherwise a
+    /// retracted paper is excluded from a paper list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wants_retracted: bool,
 }
 
 impl Mission {
@@ -320,6 +335,107 @@ pub struct Passage {
     /// and selected even when it scores low against the question as a whole.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub part_support: Vec<f64>,
+
+    /// What the text is: the page itself, or a stand-in for a paper whose
+    /// full text was not read.
+    #[serde(default, skip_serializing_if = "PassageOrigin::is_page")]
+    pub origin: PassageOrigin,
+}
+
+/// Where a passage's text came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassageOrigin {
+    /// The fetched page's own text.
+    #[default]
+    Page,
+    /// Search-engine excerpts of a paper whose page yielded nothing.
+    Excerpt,
+    /// The paper's abstract from its bibliographic record.
+    Abstract,
+    /// The synthetic count of where an exact phrase appears.
+    TermCheck,
+}
+
+impl PassageOrigin {
+    pub fn is_page(&self) -> bool {
+        *self == PassageOrigin::Page
+    }
+
+    /// The label a reader and the writer see; `None` for the page itself.
+    pub fn label(&self) -> Option<&'static str> {
+        match self {
+            PassageOrigin::Page => None,
+            PassageOrigin::Excerpt => Some("excerpts only: the paper's body was not read"),
+            PassageOrigin::Abstract => Some("abstract only: the paper's body was not read"),
+            PassageOrigin::TermCheck => Some("term check"),
+        }
+    }
+}
+
+/// What kind of publication a paper is, from its bibliographic record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaperKind {
+    Journal,
+    Conference,
+    Preprint,
+    Book,
+    #[default]
+    Other,
+}
+
+/// Retraction status of a source that is a paper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Retraction {
+    Retracted,
+    /// At least one applicable lookup answered and none says retracted.
+    Clear,
+    /// No applicable lookup answered.
+    Unknown,
+}
+
+/// Bibliographic metadata of one paper, screened before any use.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PaperMeta {
+    /// Empty for a source that could not be resolved to a work.
+    #[serde(default)]
+    pub title: String,
+    /// The first three authors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_authors: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arxiv_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openalex_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cited_by: Option<u64>,
+    #[serde(default)]
+    pub kind: PaperKind,
+    /// Some location of the work is the published version.
+    #[serde(default)]
+    pub peer_reviewed_version: bool,
+    /// `None` for a source that is not a paper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retraction: Option<Retraction>,
+    /// The reader-facing label: preprint, preprint copy, retracted, …; empty
+    /// when there is nothing to say.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// The abstract, for the abstract fallback; never shown as metadata.
+    #[serde(default, skip_serializing)]
+    pub abstract_text: String,
 }
 
 /// Where a specific field value was verified: the page it came from and how
@@ -390,6 +506,11 @@ pub struct Record {
     /// organisation described is not the one that was asked for.
     #[serde(default, skip_serializing_if = "EntityBinding::is_unresolved")]
     pub entity_binding: EntityBinding,
+
+    /// Paper lists: the work this record resolved to; `None` when unresolved
+    /// (never complete) or on any other list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper: Option<PaperMeta>,
 }
 
 /// What a passage establishes about one mission constraint for one record.
@@ -950,6 +1071,36 @@ pub struct Stats {
     /// re-screening against this run's question and seeded its evidence.
     #[serde(default)]
     pub carried_passages: usize,
+
+    /// Academic mode ran (see `Mission::academic`).
+    #[serde(default)]
+    pub academic: bool,
+    /// Sources or records matched to a bibliographic record, and records of a
+    /// paper list that matched none.
+    #[serde(default)]
+    pub papers_resolved: usize,
+    #[serde(default)]
+    pub papers_unresolved: usize,
+    /// Records whose id resolved to a work with a different title.
+    #[serde(default)]
+    pub papers_mismatched: usize,
+    /// Retracted papers left out of a paper list.
+    #[serde(default)]
+    pub retracted_excluded: usize,
+    /// Paper sources whose retraction lookups all failed.
+    #[serde(default)]
+    pub retraction_unchecked: usize,
+    /// Evidence sources read as excerpts or abstract only.
+    #[serde(default)]
+    pub abstract_only_sources: usize,
+    /// Billed OpenAlex searches this run, and what they cost.
+    #[serde(default)]
+    pub openalex_searches: usize,
+    #[serde(default)]
+    pub openalex_usd: f64,
+    /// OpenAlex answered 429; no further OpenAlex call was made this run.
+    #[serde(default)]
+    pub openalex_throttled: bool,
 }
 
 /// Accumulated time and call count for one stage.
@@ -1002,6 +1153,11 @@ pub struct ScoutReport {
     /// evidence is when a later follow-up reuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_date: Option<String>,
+
+    /// Academic answers: the screened metadata of each source that is a paper
+    /// (or sits on a preprint server), keyed by passage url.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub papers: BTreeMap<String, PaperMeta>,
 }
 
 /// How a follow-up run relates to the run it continues.
@@ -1018,6 +1174,65 @@ pub struct FollowUp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn academic_fields_are_absent_from_non_academic_payloads_and_default_on_read() {
+        // A non-academic mission and page passage serialize exactly as before.
+        let m = Mission::default();
+        let out = serde_json::to_string(&m).unwrap();
+        for k in ["academic", "paper_list", "wants_retracted"] {
+            assert!(!out.contains(k), "{k} in {out}");
+        }
+        let p = Passage {
+            url: "https://a.example/".into(),
+            title: "t".into(),
+            text: "x".into(),
+            supports: 0.9,
+            injection: 0.0,
+            currency: 1.0,
+            part_support: vec![],
+            origin: PassageOrigin::Page,
+        };
+        assert!(!serde_json::to_string(&p).unwrap().contains("origin"));
+        let r = Record::default();
+        assert!(!serde_json::to_string(&r).unwrap().contains("paper"));
+
+        // Set, they serialize; an old payload without them reads as default.
+        let mut a = Mission::default();
+        a.academic = true;
+        assert!(
+            serde_json::to_string(&a)
+                .unwrap()
+                .contains("\"academic\":true")
+        );
+        let mut q = p.clone();
+        q.origin = PassageOrigin::Abstract;
+        let js = serde_json::to_string(&q).unwrap();
+        assert!(js.contains("\"origin\":\"abstract\""), "{js}");
+        let back: Passage = serde_json::from_str(r#"{"url":"u","title":"t","text":"x"}"#).unwrap();
+        assert_eq!(back.origin, PassageOrigin::Page);
+        let old = r#"{"query":"q","mission":{"query":"q","kind":"answer","target_count":null},
+            "outcome":"complete","stats":{"rounds":1,"queries_issued":1,"pages_fetched":1,
+            "chunks_examined":1,"jev_requests":1,"jev_input_tokens":1,"jev_cost_usd":0.0,
+            "llm_requests":1,"llm_prompt_tokens":1,"llm_completion_tokens":1,"quarantined":0,
+            "rejected_ungrounded":0,"elapsed_secs":1.0,"anchor_unmentioned":0,
+            "category_echoes_dropped":0}}"#;
+        let rep: ScoutReport = serde_json::from_str(old).unwrap();
+        assert!(rep.papers.is_empty() && !rep.mission.academic && !rep.stats.academic);
+        assert_eq!(rep.stats.openalex_searches, 0);
+    }
+
+    #[test]
+    fn origin_labels_say_what_was_not_read() {
+        assert_eq!(PassageOrigin::Page.label(), None);
+        assert!(
+            PassageOrigin::Abstract
+                .label()
+                .unwrap()
+                .starts_with("abstract only")
+        );
+        assert!(PassageOrigin::Excerpt.label().unwrap().contains("not read"));
+    }
 
     #[test]
     fn normalize_entity_strips_repo_owner_slugs() {
@@ -1328,6 +1543,7 @@ mod tests {
                 standalone: "Since when is X the director general of ANFAC?".into(),
             }),
             run_date: Some("2026-12-12".into()),
+            papers: Default::default(),
         };
         let json = serde_json::to_value(&report).unwrap();
         let back: ScoutReport = serde_json::from_value(json.clone()).unwrap();

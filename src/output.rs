@@ -514,6 +514,9 @@ mod tests {
                 scope: String::new(),
                 entity_type: String::new(),
                 time_sensitive: false,
+                academic: false,
+                paper_list: false,
+                wants_retracted: false,
             },
             outcome: Outcome::Partial,
             records: vec![Record {
@@ -525,6 +528,7 @@ mod tests {
                 constraint_support: 1.0,
                 constraint_status: Vec::new(),
                 entity_binding: EntityBinding::Unresolved,
+                paper: None,
             }],
             answer: None,
             evidence: vec![],
@@ -534,6 +538,7 @@ mod tests {
             stats: Stats::default(),
             follow_up: None,
             run_date: None,
+            papers: Default::default(),
         }
     }
 
@@ -731,6 +736,7 @@ mod tests {
             injection: 0.0,
             currency: 1.0,
             part_support: vec![],
+            origin: Default::default(),
         }];
         let md = render(&r, Format::Markdown).unwrap();
         assert!(md.starts_with("# and since when?\n"), "{md}");

@@ -52,6 +52,8 @@ pub struct Sources<'a> {
     pub parallel_mode: Option<&'a str>,
     /// Route OpenRouter calls to zero-data-retention endpoints; on when unset.
     pub llm_zdr: Option<bool>,
+    /// OpenAlex key: its own daily search budget instead of the IP's shared one.
+    pub openalex_key: Option<&'a str>,
 }
 
 /// Resolved credentials and endpoints for one run.
@@ -80,6 +82,8 @@ pub struct Credentials {
     pub parallel_mode: String,
     /// Route OpenRouter calls to zero-data-retention endpoints only.
     pub llm_zdr: bool,
+    /// Optional; without it OpenAlex searches draw on the IP's shared budget.
+    pub openalex_key: Option<String>,
 }
 
 /// A configured value without surrounding whitespace or one matching pair of
@@ -186,6 +190,7 @@ impl Credentials {
             parallel_mode: pick(s.parallel_mode, "WEBSCOUT_PARALLEL_MODE")
                 .unwrap_or_else(|| "fast".to_string()),
             llm_zdr: s.llm_zdr.unwrap_or(true),
+            openalex_key: pick(s.openalex_key, "OPENALEX_API_KEY"),
         };
 
         validate_endpoint("--typesafe-endpoint", &creds.typesafe_endpoint)?;
@@ -411,6 +416,26 @@ pub enum SearchEngines {
     Ddg,
     /// Parallel (Search API) only; needs a Parallel key.
     Parallel,
+}
+
+/// Whether a run uses academic mode: Jev decides under `Auto`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "lower")]
+pub enum AcademicMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl AcademicMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AcademicMode::Auto => "auto",
+            AcademicMode::On => "on",
+            AcademicMode::Off => "off",
+        }
+    }
 }
 
 /// Everything that decides how deep the scout digs and where it draws its lines.
@@ -645,6 +670,16 @@ pub struct Tunables {
     /// wide enough that the exact floor does not matter much, and picking the
     /// midpoint avoids tuning to one example.
     pub claim_floor: f64,
+
+    /// Academic mode: `auto` lets Jev's `academic` noul decide.
+    pub academic: AcademicMode,
+    /// Billed OpenAlex searches allowed per answer run and per list run.
+    /// Without a key they share the IP's daily budget of about 100.
+    pub openalex_searches_answer: usize,
+    pub openalex_searches_list: usize,
+    /// Chunks read, in order, from a paper on an academic answer run: a
+    /// paper's results tables sit past the answer cap's first six chunks.
+    pub academic_max_chunks_per_page: usize,
 }
 
 impl Default for Tunables {
@@ -700,6 +735,11 @@ impl Default for Tunables {
             max_reaims: 2,
             currency_floor: 0.25,
             claim_floor: 0.5,
+
+            academic: AcademicMode::Auto,
+            openalex_searches_answer: 4,
+            openalex_searches_list: 20,
+            academic_max_chunks_per_page: 20,
         }
     }
 }

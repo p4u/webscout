@@ -404,6 +404,7 @@ fn list_passage(
         injection: 0.0,
         currency: 1.0,
         part_support: Vec::new(),
+        origin: Default::default(),
     }
 }
 
@@ -498,6 +499,7 @@ mod tests {
             stats: Stats::default(),
             follow_up: None,
             run_date: Some("2026-12-01".into()),
+            papers: Default::default(),
         }
     }
 
@@ -510,6 +512,7 @@ mod tests {
             injection: 0.0,
             currency: 1.0,
             part_support: vec![],
+            origin: Default::default(),
         }
     }
 
@@ -528,6 +531,7 @@ mod tests {
             constraint_support: 1.0,
             constraint_status: vec![ConstraintVerdict::Supports],
             entity_binding: EntityBinding::Same,
+            paper: None,
         }
     }
 

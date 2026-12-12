@@ -73,6 +73,8 @@ pub struct RunRecord {
     pub planner_completion_tokens: usize,
     pub planner_cost_usd: Option<f64>,
     pub error: Option<String>,
+    /// The run used academic mode.
+    pub academic: bool,
 }
 
 impl RunRecord {
@@ -120,6 +122,7 @@ impl RunRecord {
         r.records = report.records.len();
         r.pages = st.pages_fetched;
         r.rounds = st.rounds;
+        r.academic = report.mission.academic;
         r
     }
 
@@ -574,6 +577,23 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_record_says_whether_the_run_was_academic() {
+        let mut report: ScoutReport = serde_json::from_value(serde_json::json!({
+            "query": "q", "mission": {"query": "q", "kind": "answer", "target_count": null},
+            "outcome": "complete", "stats": serde_json::to_value(crate::types::Stats::default()).unwrap()
+        }))
+        .unwrap();
+        let r = RunRecord::begin("a-1", "q", "ui", "standard").finished(&report);
+        assert!(!r.academic);
+        report.mission.academic = true;
+        let r = RunRecord::begin("a-2", "q", "ui", "standard").finished(&report);
+        assert!(r.academic);
+        // A log line from before the field loads as non-academic.
+        let old: RunRecord = serde_json::from_str(r#"{"id":"x","outcome":"complete"}"#).unwrap();
+        assert!(!old.academic);
+    }
+
+    #[test]
     fn the_test_clock_is_what_it_says() {
         assert_eq!(rfc3339(NOW), "2026-09-24T10:30:00Z");
     }
@@ -828,10 +848,11 @@ mod tests {
             "planner_completion_tokens",
             "planner_cost_usd",
             "error",
+            "academic",
         ] {
             assert!(v.get(k).is_some(), "missing {k}");
         }
-        assert_eq!(v.as_object().unwrap().len(), 23);
+        assert_eq!(v.as_object().unwrap().len(), 24);
         assert!(v["llm_cost_usd"].is_null());
     }
 }

@@ -1528,6 +1528,7 @@ mod tests {
                 parallel_key: None,
                 parallel_mode: "fast".into(),
                 llm_zdr: true,
+                openalex_key: None,
             },
             None,
             crate::config::SearchEngines::Auto,
@@ -1574,6 +1575,7 @@ mod tests {
             stats: Default::default(),
             follow_up: None,
             run_date: None,
+            papers: Default::default(),
         };
         app.store_run("p1".into(), render_all(&r));
         let e = launch_error(&app, json!({"query": "since when?", "follow_up_of": "p1"}));

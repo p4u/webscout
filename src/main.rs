@@ -33,7 +33,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::browser::{Backend, Fetcher, Obscura, Parallel};
 use crate::config::Tunables;
-use crate::config::{Credentials, SearchEngines, Sources};
+use crate::config::{AcademicMode, Credentials, SearchEngines, Sources};
 use crate::llm::{Llm, ThinkingControl};
 use crate::output::Format;
 use crate::scout::Scout;
@@ -413,6 +413,12 @@ struct Cli {
     )]
     search_engines: SearchEngines,
 
+    /// Academic mode: search scholarly sources and attach bibliographic
+    /// metadata. `auto` (default) switches it on when Jev judges the request
+    /// to be about scholarly literature; `off` on the server is the rollback.
+    #[arg(long, value_enum, env = "WEBSCOUT_ACADEMIC", default_value = "auto")]
+    academic: AcademicMode,
+
     /// Do not read or write the on-disk search cache.
     ///
     /// Successful, non-empty responses are otherwise cached per engine and
@@ -549,6 +555,7 @@ async fn run(cli: Cli) -> Result<i32> {
     if cli.no_search_cache {
         tune.search_cache = false;
     }
+    tune.academic = cli.academic;
     if let Some(v) = cli.search_cache_ttl {
         tune.search_cache_ttl = std::time::Duration::from_secs(v);
     }
@@ -574,6 +581,7 @@ async fn run(cli: Cli) -> Result<i32> {
         parallel_key: cli.parallel_key.as_deref(),
         parallel_mode: cli.parallel_mode.as_deref(),
         llm_zdr: Some(cli.llm_zdr),
+        openalex_key: None,
     })?;
 
     // Searching and fetching are separate: a Parallel key picks the search lane and
@@ -620,6 +628,7 @@ async fn run(cli: Cli) -> Result<i32> {
             cli.planner_thinking_control.unwrap_or(cli.thinking_control),
             cli.fetch_concurrency,
         )
+        .with_academic(cli.academic)
         .with_mcp(cli.mcp_token.clone(), cli.mcp_max_running)
         .with_ui_dir(cli.ui_dir.clone())
         .with_password(cli.password.clone())
@@ -1197,6 +1206,7 @@ mod main_tests {
             stats: Default::default(),
             follow_up: None,
             run_date: None,
+            papers: Default::default(),
         };
         report.stats.jev_cost_usd = 0.0037;
         report.stats.llm_requests = 3;
@@ -1223,6 +1233,7 @@ mod main_tests {
             stats: Default::default(),
             follow_up: None,
             run_date: None,
+            papers: Default::default(),
         };
         report.stats.llm_requests = 3;
         let s = run_summary(&report);

@@ -4929,6 +4929,7 @@ impl Scout {
             stats: Stats::default(),
             follow_up: None,
             run_date: Some(self.today.clone()),
+            papers: BTreeMap::new(),
         };
         if let (Some(f), Some(ctx)) = (&follow, &self.thread) {
             self.emit_progress(
@@ -5615,6 +5616,11 @@ impl Scout {
             scope: parsed.scope,
             entity_type: parsed.entity_type,
             time_sensitive: parsed.time_sensitive,
+            // Decided by Jev in the parse audit below, never by the classifier.
+            academic: false,
+            // Decided at harvest start (`judge_listability`).
+            paper_list: false,
+            wants_retracted: false,
         };
 
         // Jev audits the parse rather than trusting it.
@@ -6030,6 +6036,10 @@ impl Scout {
             // constraint or anchor complaint — never by a date one — so re-asking
             // would only give the model a second chance to get it wrong.
             time_sensitive: prev.time_sensitive,
+            // Jev's verdict on the first parse; a reparse never re-asks it.
+            academic: prev.academic,
+            paper_list: false,
+            wants_retracted: false,
         };
         let a = self
             .jev
@@ -6529,6 +6539,7 @@ impl Scout {
                         constraint_support: hr.constraint_support,
                         constraint_status: hr.constraint_status,
                         entity_binding: hr.binding,
+                        paper: None,
                     };
                     match store.get(&key) {
                         Some(existing) if better_or_equal(existing, &record) => {}
@@ -10340,6 +10351,7 @@ impl Scout {
             injection: s.injection,
             currency: s.currency,
             part_support: s.parts.clone(),
+            origin: PassageOrigin::Page,
         };
         for (i, s) in screened.iter().enumerate() {
             match screen_verdict(&self.t(), s) {
@@ -10991,6 +11003,7 @@ impl Scout {
                     injection: inj,
                     currency: 1.0,
                     part_support: Vec::new(),
+                    origin: PassageOrigin::Page,
                 }
             })
             .collect();
@@ -15731,6 +15744,7 @@ mod tests {
             injection: 0.0,
             currency: 1.0,
             part_support: Vec::new(),
+            origin: Default::default(),
         }
     }
 
@@ -20206,6 +20220,7 @@ mod tests {
             injection: 0.0,
             currency: 1.0,
             part_support: vec![],
+            origin: Default::default(),
         })
         .collect();
         let screened = vec![
@@ -20271,6 +20286,7 @@ mod tests {
             injection: 0.0,
             currency: 1.0,
             part_support: vec![],
+            origin: Default::default(),
         };
         let carried = vec![
             p("u1", "T1", "a"),
