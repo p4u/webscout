@@ -574,8 +574,9 @@ pub struct Serper {
     pub concurrency: usize,
 }
 
-/// Queries in flight at once on the Serper lane (typical latency 1-2.5 s each).
-const SERPER_CONCURRENCY: usize = 8;
+/// Queries in flight at once on the Serper lane. The account reports a rate
+/// limit of 5 per second; at 8 in flight list runs drew 429s (2026-12-11).
+const SERPER_CONCURRENCY: usize = 5;
 const SERPER_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Deserialize)]
@@ -671,7 +672,7 @@ impl Serper {
             }
             if attempt == 0 && (status.is_server_error() || status.as_u16() == 429) {
                 attempt += 1;
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                tokio::time::sleep(Duration::from_millis(1500)).await;
                 continue;
             }
             bail!(

@@ -17,10 +17,11 @@ pub const OPENROUTER_JUDGE_MODEL: &str = "~typesafe/jev-latest";
 pub const DEFAULT_LLM_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 /// Default model per slot, chosen on OpenRouter with ZDR (2026-12-11): the
 /// writer gave the most complete multi-part answers, the extractor the most
-/// complete rows, and the planner was kept for lack of a better-measured one.
+/// complete rows, and the planner the best Jev-gated queries with parses as
+/// sound as qwen3.8-27b's (see CLAUDE.md, "Three model slots").
 pub const DEFAULT_LLM_MODEL: &str = "openai/gpt-6-luna";
 pub const DEFAULT_EXTRACT_MODEL: &str = "google/gemini-3.1-flash-lite";
-pub const DEFAULT_PLANNER_MODEL: &str = "qwen/qwen3.8-27b";
+pub const DEFAULT_PLANNER_MODEL: &str = "google/gemini-3.1-flash-lite";
 
 /// Where each credential and endpoint may come from, flags first.
 #[derive(Default)]

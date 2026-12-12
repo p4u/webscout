@@ -493,8 +493,12 @@ dropped.
 The planner LLM is a separate slot from the writer LLM: use `--planner-model`
 (or `WEBSCOUT_PLANNER_MODEL`) to route research-plan, mission-parse, re-aim
 and query-writing calls through a reasoning-friendly model while the writer
-model handles extraction and prose. When unset the writer model is used for
-both.
+model handles extraction and prose. When unset it follows a named writer, else
+defaults to `google/gemini-3.1-flash-lite`: replaying 154 captured planner calls
+and 102 mission parses (2026-12-11) and scoring the outputs with webscout's own
+Jev checks, it matched `qwen/qwen3.8-27b` on parse audits (67% vs 64-69% passing
+all three), kept anchors better (0.86 vs 0.76), and wrote queries the gate
+rated higher (0.66 vs 0.59) with 28% fewer of them.
 
 **Why the planner slot exists — measured.** A "companies integrating
 Decidim" run on the pre-plan pipeline produced **130 hits and 0 pages
