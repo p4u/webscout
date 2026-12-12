@@ -1221,6 +1221,10 @@ pub struct Stats {
     /// URLs refused because their host is internal (`reject_internal_host`).
     #[serde(default)]
     pub urls_refused: usize,
+
+    /// Chunks of long documents screened past the answer cap (deep read).
+    #[serde(default)]
+    pub deep_read_chunks: usize,
 }
 
 impl Stats {
