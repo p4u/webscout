@@ -43,6 +43,7 @@ docker run --rm -p 8080:8080 \
 | `WEBSCOUT_DATA_DIR` | no | where the run log behind the Statistics tab is kept (`runs.jsonl`; `/data` in the image — mount a volume there) |
 | `WEBSCOUT_MCP_TOKEN` | to enable MCP | bearer token every MCP client must send; unset disables `/mcp` |
 | `WEBSCOUT_MCP_MAX_RUNNING` | no | MCP searches allowed at once (default 4) |
+| `WEBSCOUT_MCP_MAX_QUEUED` | no | MCP searches waiting beyond that (default 1000; 0 refuses instead) |
 | `PARALLEL_API_KEY` | recommended | enables the Parallel Search API lane; without it only DuckDuckGo searches, which currently serves bot checks |
 | `WEBSCOUT_PARALLEL_MODE` | no | Parallel search mode, `fast` by default (about $1 per 1k requests, ~0.7 s, handles Spanish); `turbo` is English/Japanese only; `basic`/`advanced` cost 5x |
 | `WEBSCOUT_ACADEMIC` | no | academic mode: `auto` (default: Jev decides per request), `on`, `off` (the rollback); a request's own `on` or `off` wins; its `auto` keeps the server's choice |
@@ -88,6 +89,11 @@ Open the UI's **Connect AI tools** dialog for ready-to-paste setups, or see
 claude mcp add --transport http webscout https://<your-host>/mcp \
   --header "Authorization: Bearer <WEBSCOUT_MCP_TOKEN>"
 ```
+
+Scripts must send a browser-like or library User-Agent. The public deployment sits
+behind Cloudflare, which answers 403 to Python's urllib default (`Python-urllib/3.x`)
+on `/api/*` and `/mcp`; `requests`, `httpx` and `curl` pass, or set the
+`User-Agent` header yourself.
 
 ## Why two models
 
@@ -768,6 +774,26 @@ Every harvest record carries:
   email retrieved from the municipality's own website while the entity was found on
   a directory page)
 
+A record that meets a time criterion only by a labelled estimate ("2027
+(estimated: elected 2023, four-year term)") has `estimated` in `constraint_status`
+and the status "estimated: …". It counts toward the target unless the option
+`allow_estimates` is off, and a note says how many rows rest on an estimate.
+
+An answer run carries `answer_fields`: one entry per requested field, in order,
+`{field, value, status, estimated, source_url, sources, support}`. `status` is
+`found`, `estimated`, `not_found` or `unverified` (treat it as `not_found`; it means
+a check failed, not that the value is wrong). `sources` are the `[n]` citations on
+the value. Pass the option `fields` (`"official_website,general_contact_email"`) to
+fix the names; without it the classifier names them. The CSV of an answer run is
+`field,value,status,estimated,source_url,support`.
+
+A question about a named subject that finds none of the requested details is
+answered once with what the subject is: outcome `partial`, the note "Identity only:
+none of the requested profile fields were found.", every `answer_fields` entry
+`not_found`, `stats.identity_fallback` true. A website whose domain does not carry the
+subject's name is checked against its own pages and explained in a note; when the
+pages belong to another organisation the field is `unverified`, never dropped.
+
 In JSON and JSONL these serialize automatically. In CSV, the columns are mission
 fields, then `source_url`, `grounding`, `constraint_support`, then one
 `{field}_source_url` column for each field whose provenance source differs from
@@ -925,6 +951,9 @@ question* is being asked rather than compromising between them.
 | `--no-follow` | off | Skip the link-following phase; use only search results. Useful for narrow, cost-bounded runs. |
 | `--no-enrich` | off | Skip enrichment; output only what listing pages directly stated. |
 | `--no-plan` | off | Skip the research plan; hand all query generation to the LLM planner. |
+| `--no-type-check` | off | Do not check that each item is of the requested type (the API's `type_check: false`). |
+| `--no-estimates` | off | Count only stated values toward the target, never labelled estimates (`allow_estimates: false`). |
+| `--fields a,b,c` | off | Fix the result's field names (snake_case, at most 20), like the API's `fields`. |
 | `--planner-model MODEL` | writer model | Use a separate model for research plan, parse, re-aim and query writing. Same endpoint / key as the writer model. |
 | `--enrich-batch N` | 25 | Override the profile default for entities enriched per round. |
 | `--thinking-control MODE` | `auto` | How to tell the writer endpoint to stop reasoning. `auto` uses the OpenRouter form for `openrouter.ai`, nothing elsewhere. `vllm` sends `chat_template_kwargs.enable_thinking` — measured 2026-09-18: switching this off cut an extraction call from **58.3 s / 7,713 tokens** (23,631 chars of reasoning) to **1.4 s / 48 tokens** with identical records. `effort` sends `reasoning_effort: medium/none`. `openrouter` sends `reasoning.effort/enabled`. `off` sends nothing. Also `$WEBSCOUT_THINKING_CONTROL`. |
@@ -1090,6 +1119,16 @@ sub-counter within it is printed only when it fired:
 
 `Harvest` only appears on harvest missions and only when any of the three counters is
 non-zero.
+
+`stats.cost_usd` in every report (and `cost_usd` at the top of an MCP result) is the
+metered total: Jev, the LLM slots and OpenAlex. Search and page-reader API charges
+(Parallel) are not metered and not included. It is null when a model endpoint that
+was used reported no price.
+
+Also in `stats`: `identity_fallback` (the answer only says what the subject is),
+`deep_read_chunks` (chunks of long documents screened past the answer cap),
+`records_estimated` (rows complete only by a labelled estimate), `type_excluded`,
+`pages_timed_out` and `urls_refused`.
 
 ## Profiling
 
@@ -1261,13 +1300,13 @@ Bearer` challenge. The token is compared in constant time and never logged.
 **Searches are jobs.** A question takes 15 s to 2 min and a list can take half an
 hour, beyond any client's tool timeout, so a run lives in a spawned task,
 independent of the connection that started it (the opposite of the NDJSON
-endpoint, where a disconnect cancels the run). The server remembers the last 100
-searches until it restarts and runs at most `WEBSCOUT_MCP_MAX_RUNNING` (default 4)
-at once.
+endpoint, where a disconnect cancels the run). The server remembers every queued or
+running search and the last 100 finished ones until it restarts, and runs at most
+`WEBSCOUT_MCP_MAX_RUNNING` (default 4) at once.
 
 | Tool | What it does |
 |---|---|
-| `search` | Starts a search and waits about 10 s. A quick answer comes back in the same call; otherwise it returns `status: "running"` and a `request_id`. |
+| `search` | Starts a search and waits about 10 s. A quick answer comes back in the same call; otherwise it returns `status: "running"` (or `"queued"`) and a `request_id`. |
 | `get_search_result` | Waits up to `wait_seconds` (default 10, max 15) and returns the result, or the progress so far. `detail: "simple"` is the result text; `"full"` adds sources, notes, quarantined pages, tokens and cost, stats and structured records; `format` returns an export verbatim. |
 | `start_search` | Like `search` but returns at once, for background runs. |
 | `get_search_status` | Stage, pages read, items found, cost so far, recent progress. |
@@ -1287,6 +1326,27 @@ including an eight-minute list search. The waits are short on purpose: a client
 checking every ten seconds costs this server nothing, and a short call stays
 inside every client's tool timeout except opencode's 5 s default, which is why
 its setup snippet sets `"timeout": 90000`.
+
+**Searches queue.** Beyond the running limit a search waits in line with
+`status: "queued"` and a `position`; treat it as running and keep calling
+`get_search_result`, which also wakes when the search starts. The queue holds
+`WEBSCOUT_MCP_MAX_QUEUED` searches (default 1000; `--mcp-max-queued`; 0 refuses
+whenever every slot is busy, the old behaviour). A full queue answers
+`{"error":"queue_full","queued":N,"max_queued":M,"retry_after_seconds":S}`. The
+same query with the same options while the first is queued or running returns
+that search with `deduplicated: true`, so a client that loops cannot fan out into
+paid runs. Queued searches do not survive a restart; an id from before one is
+reported as possibly lost. A queued search has no expiry: a client that fills the
+queue and leaves still pays for every run; cancel what you no longer need.
+
+**Results for programs.** `detail: "simple"` returns the same text in both channels:
+the text block, and `structuredContent` with `request_id`, `status`, `outcome`,
+`cost_usd`, `elapsed_seconds`, `text` and, for an answer, `answer_fields`. Claude Code
+forwards only `structuredContent` and most other clients only the text, so each is
+complete on its own. The text ends with `(outcome partial · 34 s · $0.0189)`.
+Options worth knowing for a CRM: `fields` fixes the field names, `urls` (up to 10)
+pins the pages to read, `type_check` and `allow_estimates` switch the list checks
+below.
 
 **List results are capped.** The simple and full views return as many items as
 the request asked for (50 if it named no number), complete ones first; `limit: 0`
@@ -1565,6 +1625,46 @@ Pages are fetched through obscura: plain HTTP first, its browser where a page
 needs one. It must be installed (`obscura` and `obscura-worker` on PATH, or
 `--obscura-bin`); a missing obscura is a startup error. The hosted reader fallback was
 removed (2026-12-11): it returned nothing on bot-protected sites obscura reads.
+
+On a question, the plain-HTTP stage and each PDF download stop after 30 s
+(pages not read by then go to the browser), the browser gets 20 s per page and
+renders a batch of three or fewer one page at a time, and PDFs download two at a
+time beside it; a page over 10 s is logged, and pages given up on are counted in
+`stats.pages_timed_out`. Every URL, whatever its origin, and every redirect is
+refused when its host is internal (no dot, `localhost`, `*.local`, `*.internal`, or
+a private, loopback, link-local, CGNAT or unique-local address in any notation);
+`stats.urls_refused` counts them and a note names them. A name that resolves to an
+internal address is refused too: the plain-HTTP client drops internal addresses from
+its DNS answers, and obscura refuses private addresses on its own (do not set
+`OBSCURA_ALLOW_PRIVATE_NETWORK` on a server). What remains is a name that changes its
+answer between two reads of the same page.
+
+While part of a question is open, up to two long legal documents read that run (a
+PDF, or text with three or more "Artículo" headings) are screened past the usual
+chunk cap for the open parts only, and the walk of the subject's own site is also
+offered its links to PDFs and gazettes (BOE, BOCM, DOGC, BOIB, `bop.*`). The
+`urls` option pins pages over the API and MCP, as `--url` does on the command
+line; a long legal document among them is read past the chunk cap the same way.
+
+### Lists: type, deciding fact, estimates
+
+- **Type.** Each item is checked to be of the kind asked for (`is one of the
+  professional colleges`), on the listing page, like any criterion: a petition page
+  put 245 signatories on a list of colleges. A contradicted type drops the row
+  (`stats.type_excluded`). Turn it off with `type_check: false` when the pages never
+  say what their items are.
+- **The deciding fact first.** For a criterion no listing states ("will hold
+  elections in 2027"), Jev names the field that settles it; until a row meets it,
+  only that field and the row's website are looked up, the field on the row's own
+  site first. Contact details wait.
+- **Estimates.** A date worked out from stated facts counts, labelled (see Output);
+  `allow_estimates: false` counts only stated dates.
+- **Early note.** When 20 rows have been tried on such a criterion and at most one
+  meets it, a note says so and suggests dropping it (or asking for the year as a
+  field). The run still stops only when Jev's steer says so.
+- **Paper lists** are typed by their works: academic mode's OpenAlex-first lists get
+  no type constraint, no criterion-first enrichment and no estimates, and keep their
+  own order (on topic, citations, year).
 
 ### Search lanes
 

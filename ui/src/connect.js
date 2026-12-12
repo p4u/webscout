@@ -94,6 +94,12 @@ export const CLIENTS = [
         code: (url, token) => `URL:    ${url}\nHeader: Authorization: Bearer ${token}`,
       },
       {
+        where:
+          'Your own script: also send a User-Agent header. The public server sits behind Cloudflare, which answers 403 to Python\'s urllib default ("Python-urllib/3.x"); requests, httpx and curl pass.',
+        code: (url, token) =>
+          `curl -s ${url} \\\n  -H "Authorization: Bearer ${token}" \\\n  -H "User-Agent: my-agent/1.0" \\\n  -H "Content-Type: application/json" \\\n  -H "Accept: application/json, text/event-stream" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`,
+      },
+      {
         where: 'Cursor — ~/.cursor/mcp.json',
         code: (url, token) =>
           JSON.stringify(
@@ -166,7 +172,7 @@ export const CLIENTS = [
 
 export const TOOL_NOTES = [
   ['search', 'runs a search with the same options as this page and usually returns the verified answer in the same call; a longer search returns a request id instead.'],
-  ['start_search', 'starts a search in the background and returns its request id at once.'],
+  ['start_search', 'starts a search in the background and returns its request id at once; beyond the running limit it waits in a queue ("queued").'],
   ['get_search_result', 'waits about 10 s for the result; the assistant calls it again while the search is still running. "simple" gives the result text, "full" adds sources, notes, cost and statistics.'],
   ['get_search_status', 'shows progress, pages read and cost so far.'],
   ['cancel_search, list_searches, list_search_options', 'stop a search, find a request id again, and describe every option.'],

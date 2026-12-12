@@ -20,7 +20,7 @@ Because the checking happens on the server, a webscout result is safer to rely o
 
 Never start the same search twice to "speed it up" or because it is taking a while: the first one is still running and a duplicate only doubles the cost. If you lose a `request_id`, `list_searches` shows the server's recent searches with their ids, newest first.
 
-Use `start_search` instead of `search` when you want a long search (usually a list) to run in the background while you do other work, or to run several searches in parallel: it returns the `request_id` at once. Collect each result later with `get_search_result`. The server runs only a few searches at once (4 by default); if you get a "searches are already running" error, wait for one to finish or cancel one.
+Use `start_search` instead of `search` when you want a long search (usually a list) to run in the background while you do other work, or to run several searches in parallel: it returns the `request_id` at once. Collect each result later with `get_search_result`. The server runs a few searches at once (4 by default) and queues the rest: a `"status": "queued"` result has a `position`; treat it as running and keep calling `get_search_result`. If the queue is full you get `queue_full` with `retry_after_seconds`: wait that long before starting it again. Starting the identical search again while it is queued or running returns the same `request_id` with `deduplicated: true`.
 
 `get_search_status` reports progress without waiting (stage, round, pages read, items found, cost so far, recent progress lines) — useful to tell the user how a long list is going. `cancel_search` stops a search; nothing it found is kept.
 
@@ -62,8 +62,13 @@ Signals inside an answer:
 - **`[unsupported]`** after a sentence means no source backs that sentence. Treat it as unverified.
 - **"not found in the sources"** in the answer means exactly that for that part.
 - The **notes** explain caveats: sources that disagree, superseded information, pages ignored because they tried to instruct the AI ("quarantined").
+- A note **"Identity only…"** means none of the requested details were found and the answer only says what the subject is. A note that a website's domain does not contain the organisation's name tells you how far to trust that website; if its field is `unverified`, do not store it as the official site.
 
 For a **list**, each row carries a **status**: `complete` (every requested field found and every criterion verified), or what is missing or unverified ("missing: website", "unverified: will hold elections in 2026 or 2027"). Complete rows come first. Only complete rows have been verified against all the criteria — if you present the other rows, say what each one lacks. The list is cut to the requested count by default; pass `limit: 0` to get every row found, or a number for fewer. `records_total` and `records_complete` (in `detail: "full"`) give the counts.
+
+For a program that reads fields by name (a CRM), pass `fields` with the names you want, comma-separated or as a list ("official_website,general_contact_email,member_count"): an answer then carries `answer_fields`, one entry per field with `value`, `status` (`found`, `estimated`, `not_found`, `unverified` — treat `unverified` as not found), `source_url` and `sources`. Every finished result carries `cost_usd` (language models and verification; search API charges are not included). With `detail: "simple"` the same text is in the text block and in `structuredContent.text`, beside `outcome`, `cost_usd` and `answer_fields`.
+
+A list row can also be `estimated: …`: it meets a date criterion only by a value worked out from stated facts. Such rows count toward the target unless you pass `allow_estimates: false`; say they are estimates when you relay them.
 
 To hand the user a file, use `format`: `csv` (a spreadsheet, with a source column per field), `markdown`, `json` (everything, including every passage read — large) or `jsonl`. Exports are never cut by `limit`. For reading the result yourself, use `detail` instead.
 
@@ -127,10 +132,16 @@ What changes in the result:
 | `no_enrich` | true / false | For lists: skip looking up each item's missing details (email, website…) and keep only what list pages say. Much faster, much less complete. |
 | `no_follow` | true / false | For lists: do not open the links found on list pages. Faster, may find fewer items. |
 | `no_search_cache` | true / false | Ignore search results cached in the last few hours. Use it when something changed very recently. |
+| `fields` | names, comma-separated or a list (≤ 20) | Fix the result's field names when a program reads them by name. |
+| `urls` | up to 10 http(s) addresses | Read these pages instead of searching (a question is answered from them only; a list starts from them). Private-network addresses are refused. |
+| `type_check` | true (default) / false | For lists: keep only items of the requested kind. Turn off when the pages never say what their items are. |
+| `allow_estimates` | true (default) / false | For lists with a date condition: count items whose date is a labelled estimate. `false` counts only stated dates. |
 
 Everything else (search engines, thresholds, batch sizes, models) goes in the `options` object and is rarely worth touching; `list_search_options` describes every option with its default and range. The ones occasionally useful: `search_engines` (`auto`, `ddg`, `parallel`) to pin one engine, and `llm_model` / `planner_model` / `extract_model` to try different models for writing, planning or list extraction.
 
 ## Cost and time
+
+Calling the MCP endpoint from your own script: send a User-Agent header. The public server sits behind Cloudflare, which answers 403 to Python's urllib default (`Python-urllib/3.x`); `requests`, `httpx` and `curl` pass.
 
 Each search costs real money on the server (language models plus verification calls). As a rough guide: a question costs about $0.01–0.04 and takes 15 seconds to 2 minutes; a 10–30 item list costs about $0.10–0.50 and takes 5–20 minutes. `detail: "full"` reports the exact cost. Prefer one well-written request to several loose ones, do not repeat a finished search hoping for a different result, and use `no_enrich` when the user only needs names.
 

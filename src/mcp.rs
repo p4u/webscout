@@ -110,7 +110,11 @@ request_id: the question is read in the context of the earlier ones and their so
 reused, so it is often answered without a new web search. Questions about research literature (a \
 paper's result, the papers on a topic, whether a concept is known) are detected and answered from \
 scholarly sources, each labelled where it applies (preprint, abstract only, retracted); set \
-`academic` to \"on\" or \"off\" only to override the detection.";
+`academic` to \"on\" or \"off\" only to override the detection. For a program that reads fields \
+by name, pass `fields` (\"official_website,general_contact_email\"): a finished answer then carries \
+`answer_fields`, one entry per field with its value and status (found, estimated, not_found, \
+unverified). Every finished result carries `cost_usd`. `urls` pins up to 10 pages to read instead \
+of searching.";
 
 // ------------------------------------------------------------------- state --
 
@@ -966,7 +970,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "search",
             "title": "Search the web (verified)",
-            "description": "Search the web and get a verified answer: webscout reads the pages it finds and returns only what it could check against them — a cited answer for a question, or a table for a list request. Use this for any web lookup. It waits about 10 s; a quick question may be answered in this call. Otherwise the response has status \"running\" and a request_id: call get_search_result with it, and call again straight away while the status is still \"running\" (each call waits about 10 s). Questions usually take 15 s to 2 min; lists can take many minutes. Do not start the same search again. To ask a follow-up about a finished result, pass its request_id as follow_up_of. Questions about research literature are detected and answered from scholarly sources (argument academic: auto, on, off).",
+            "description": "Search the web and get a verified answer: webscout reads the pages it finds and returns only what it could check against them — a cited answer for a question, or a table for a list request. Use this for any web lookup. It waits about 10 s; a quick question may be answered in this call. Otherwise the response has status \"running\" (or \"queued\" when the server is busy; treat it as running) and a request_id: call get_search_result with it, and call again straight away while the status is still \"running\" (each call waits about 10 s). Questions usually take 15 s to 2 min; lists can take many minutes. Do not start the same search again. To ask a follow-up about a finished result, pass its request_id as follow_up_of. Questions about research literature are detected and answered from scholarly sources (argument academic: auto, on, off).",
             "inputSchema": {
                 "type": "object",
                 "properties": search_props,
@@ -1002,7 +1006,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_search_result",
             "title": "Get a search result",
-            "description": "Return the result of a search started with search or start_search, waiting up to wait_seconds (default 10, max 15) for it to finish. If it is still running, returns status \"running\" with progress: call again with the same request_id — no need to sleep in between. detail=\"simple\" returns only the result text (the answer, or the table of items); detail=\"full\" adds sources with support scores (for scholarly questions also each source's paper: year, venue, citations, preprint and retraction labels), notes, pages ignored for prompt injection, tokens and cost, run statistics and structured records. format returns an export (markdown, json, csv, jsonl) verbatim instead.",
+            "description": "Return the result of a search started with search or start_search, waiting up to wait_seconds (default 10, max 15) for it to finish. If it is queued or still running, returns that status with its queue position or progress: call again with the same request_id — no need to sleep in between. detail=\"simple\" returns only the result text (the answer, or the table of items); detail=\"full\" adds sources with support scores (for scholarly questions also each source's paper: year, venue, citations, preprint and retraction labels), notes, pages ignored for prompt injection, tokens and cost, run statistics and structured records. format returns an export (markdown, json, csv, jsonl) verbatim instead. With detail=\"simple\" the same text is also in structuredContent, beside outcome, cost_usd and, for a question, answer_fields.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1039,7 +1043,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_search_status",
             "title": "Check a search's progress",
-            "description": "Return a search's status without waiting: running, finished, failed or cancelled, with elapsed time, the current stage, pages read, items found, cost so far and the latest progress messages.",
+            "description": "Return a search's status without waiting: queued (with its position), running, finished, failed or cancelled, with elapsed time, the current stage, pages read, items found, cost so far and the latest progress messages.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"request_id": request_id_schema()},
@@ -1051,7 +1055,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "cancel_search",
             "title": "Cancel a search",
-            "description": "Stop a running search. Nothing it found so far is kept. Has no effect on a search that already finished.",
+            "description": "Stop a queued or running search. A queued one leaves the queue at no cost; nothing a running one found so far is kept. Has no effect on a search that already finished.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"request_id": request_id_schema()},
@@ -1063,7 +1067,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "list_searches",
             "title": "List recent searches",
-            "description": "List the searches this server remembers (the most recent 100, running ones included), newest first, with their request_id, status and query. Useful to find a request_id again.",
+            "description": "List the searches this server remembers (every queued or running one and the most recent 100 finished), newest first, with their request_id, status, queue position and query. Useful to find a request_id again.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             "annotations": {"title": "List recent searches", "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false},
         }),
