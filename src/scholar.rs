@@ -505,6 +505,121 @@ pub fn match_title<'a>(title: &str, works: &'a [Work]) -> Option<&'a Work> {
     }
 }
 
+/// A title's main part, normalised: the text before a subtitle (":", " - ",
+/// " – ", " — "), so "Pinocchio: Nearly Practical…" and its namesake with a
+/// variant subtitle compare equal.
+pub fn main_title(title: &str) -> String {
+    let t = strip_title_markup(title);
+    let cut = [":", " - ", " – ", " — "]
+        .iter()
+        .filter_map(|sep| t.find(sep))
+        .min()
+        .unwrap_or(t.len());
+    let head = normalize_work_title(&t[..cut]);
+    if head.is_empty() {
+        normalize_work_title(&t)
+    } else {
+        head
+    }
+}
+
+/// Does one of a work's first three authors carry `surname`? Names with no
+/// Latin letters (a Cyrillic display name) cannot be compared and pass.
+fn has_author(w: &Work, surname: &str) -> bool {
+    let want = normalize_work_title(surname);
+    if want.is_empty() {
+        return true;
+    }
+    let names: Vec<String> = w
+        .authorships
+        .iter()
+        .flatten()
+        .take(3)
+        .filter_map(|a| a.author.as_ref()?.display_name.clone())
+        .collect();
+    let latin = |n: &String| {
+        crate::scout::fold_ascii_lower(n)
+            .chars()
+            .any(|c| c.is_ascii_lowercase())
+    };
+    if names.is_empty() || !names.iter().any(latin) {
+        return true;
+    }
+    names.iter().any(|n| {
+        normalize_work_title(n).ends_with(&want)
+            || n.split_whitespace()
+                .any(|t| normalize_work_title(t) == want)
+    })
+}
+
+/// Is `w` the paper a planner named, by code alone: equal main titles, a year
+/// within two, and the surname among the first authors when one was named. A
+/// one-word main title with no author must match whole.
+pub fn named_match(title: &str, year: Option<u32>, author: Option<&str>, w: &Work) -> bool {
+    let found = w.title.as_deref().unwrap_or_default();
+    let main = main_title(title);
+    if main.is_empty() || main != main_title(found) {
+        return false;
+    }
+    let found_year = w
+        .publication_year
+        .as_ref()
+        .and_then(Value::as_u64)
+        .map(|y| y as u32);
+    if let Some(y) = year
+        && !found_year.is_some_and(|f| y.abs_diff(f) <= 2)
+    {
+        return false;
+    }
+    let author = author.map(str::trim).filter(|a| !a.is_empty());
+    let one_word = !strip_title_markup(title)
+        .split([':', '-', '–', '—'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .contains(char::is_whitespace);
+    match author {
+        Some(a) => has_author(w, a),
+        None => !one_word || normalize_work_title(title) == normalize_work_title(found),
+    }
+}
+
+/// A named-paper lookup: found, answered without it, or not answered (budget,
+/// breaker or a failed call), which a later round may retry.
+#[derive(Debug)]
+pub enum Named {
+    Found(Box<PaperMeta>),
+    Missing,
+    Unasked,
+}
+
+/// The named paper among `works`: a whole-title match first, then a published
+/// version, then the most cited (OpenAlex keeps duplicates of famous papers).
+pub fn pick_named<'a>(
+    title: &str,
+    year: Option<u32>,
+    author: Option<&str>,
+    works: &'a [Work],
+) -> Option<&'a Work> {
+    let whole = normalize_work_title(title);
+    let cites = |w: &Work| {
+        w.cited_by_count
+            .as_ref()
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    works
+        .iter()
+        .filter(|w| named_match(title, year, author, w))
+        .max_by_key(|w| {
+            (
+                normalize_work_title(w.title.as_deref().unwrap_or_default()) == whole,
+                w.list_status().0 == Some(true),
+                cites(w),
+            )
+        })
+}
+
 // ---------------------------------------------------------------- works --
 
 /// An OpenAlex work, as much of it as academic mode reads.
@@ -1982,6 +2097,39 @@ impl Scholar {
         Some(self.keep(url, meta))
     }
 
+    /// A planner-named paper (one billed search): `title.search` on the main
+    /// title within two years of the named one, checked by `pick_named`. The
+    /// whole title missed half of round 3's landmarks (19 of 40 found).
+    pub async fn find_named(&self, title: &str, year: Option<u32>, author: Option<&str>) -> Named {
+        let cut = [":", " - ", " – ", " — "]
+            .iter()
+            .filter_map(|sep| title.find(sep))
+            .min()
+            .unwrap_or(title.len());
+        let q = normalize_title_query(&title[..cut]);
+        let q = if q.is_empty() {
+            normalize_title_query(title)
+        } else {
+            q
+        };
+        let mut filter = format!("title.search:{q}");
+        if let Some(y) = year {
+            filter.push_str(&format!(
+                ",publication_year:{}-{}",
+                y.saturating_sub(2),
+                y + 2
+            ));
+        }
+        let Some((_, works)) = self.search("", Some(&filter), None, 1, 10).await else {
+            return Named::Unasked;
+        };
+        let Some(w) = pick_named(title, year, author, &works) else {
+            return Named::Missing;
+        };
+        let link = w.link().unwrap_or_default();
+        Named::Found(Box::new(self.complete(&link, w).await))
+    }
+
     /// The published version of a preprint or working paper (one billed search):
     /// same normalised title, published at a venue, a plausible year. OpenAlex
     /// keeps NBER w25018 and its 2021 Journal of Econometrics article apart.
@@ -2823,6 +2971,118 @@ mod tests {
         c.trip_search();
         assert!(c.throttled() && !c.try_spend());
         assert_eq!(c.searches(), 0);
+    }
+
+    #[test]
+    fn a_named_paper_matches_on_main_title_year_and_author() {
+        let w = |title: &str, year: u64, authors: &[&str], cites: u64| {
+            work(serde_json::json!({
+                "id": format!("https://openalex.org/W{cites}"),
+                "title": title,
+                "publication_year": year,
+                "cited_by_count": cites,
+                "authorships": authors.iter()
+                    .map(|a| serde_json::json!({"author": {"display_name": a}}))
+                    .collect::<Vec<_>>(),
+            }))
+        };
+        assert_eq!(
+            main_title("Pinocchio: Nearly Practical Verifiable Computation"),
+            "pinocchio"
+        );
+        assert_eq!(
+            main_title("Scalable, transparent - and post-quantum"),
+            "scalabletransparent"
+        );
+        assert_eq!(main_title(": odd"), "odd");
+        let groth = w(
+            "On the Size of Pairing-Based Non-interactive Arguments",
+            2016,
+            &["Jens Groth"],
+            900,
+        );
+        let t = "On the size of pairing-based non-interactive arguments";
+        assert!(named_match(t, Some(2016), Some("Groth"), &groth));
+        assert!(named_match(t, Some(2018), None, &groth), "two years apart");
+        assert!(
+            !named_match(t, Some(2019), Some("Groth"), &groth),
+            "three years apart"
+        );
+        assert!(
+            !named_match(t, Some(2016), Some("Parno"), &groth),
+            "another first author"
+        );
+        // A variant subtitle still matches on the main title.
+        let pin = w(
+            "Pinocchio: nearly practical verifiable computation",
+            2013,
+            &["Bryan Parno", "Jon Howell"],
+            1500,
+        );
+        assert!(named_match(
+            "Pinocchio: Practical Verifiable Computation",
+            Some(2013),
+            Some("Parno"),
+            &pin
+        ));
+        // One word without an author must match whole.
+        assert!(!named_match(
+            "Pinocchio: Practical Verifiable Computation",
+            Some(2013),
+            None,
+            &pin
+        ));
+        // The surname may be second or third, folded, or hyphenated.
+        let stark = w(
+            "Scalable, transparent, and post-quantum secure computational integrity",
+            2018,
+            &["Eli Ben-Sasson", "Iddo Bentov"],
+            700,
+        );
+        assert!(named_match(
+            "Scalable, Transparent, and Post-Quantum Secure Computational Integrity",
+            Some(2018),
+            Some("Ben-Sasson"),
+            &stark
+        ));
+        assert!(named_match(
+            "Scalable, Transparent, and Post-Quantum Secure Computational Integrity",
+            Some(2018),
+            Some("Bentov"),
+            &stark
+        ));
+        let cyr = w(
+            "Difference-in-differences with multiple time periods",
+            2021,
+            &["Брантли Каллауэй"],
+            5000,
+        );
+        assert!(
+            named_match(
+                "Difference-in-Differences with Multiple Time Periods",
+                Some(2021),
+                Some("Callaway"),
+                &cyr
+            ),
+            "a name in another script cannot be compared"
+        );
+        // Duplicates: the whole title first, then the most cited.
+        let dup = w(
+            "On the Size of Pairing-Based Non-interactive Arguments",
+            2016,
+            &["J. Groth"],
+            30,
+        );
+        let other = w(
+            "On the size of pairing-based arguments revisited",
+            2017,
+            &["Jens Groth"],
+            5000,
+        );
+        let works = vec![dup, other, groth.clone()];
+        let got = pick_named(t, Some(2016), Some("Groth"), &works).unwrap();
+        assert_eq!(got.openalex_id().as_deref(), Some("W900"));
+        assert!(pick_named(t, Some(2010), None, &works).is_none());
     }
 
     #[test]

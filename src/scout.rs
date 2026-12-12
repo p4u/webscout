@@ -5005,8 +5005,15 @@ enum RecordOrder {
 
 /// A paper's topic probability in quarters: tenths put uncited 2026 preprints
 /// at 0.95 above Goodman-Bacon's 10,169-cited 0.94 (L5, 2026-12-12).
-fn relevance_band(r: &Record) -> i64 {
-    (r.relevance.unwrap_or(0.0) * 4.0).floor() as i64
+fn relevance_band(r: &Record, by_importance: bool) -> i64 {
+    // Ranked by importance, any on-topic work competes on citations alone:
+    // quarters put 76-citation rows above Groth16 and Pinocchio (L1, round 3).
+    let p = r.relevance.unwrap_or(0.0);
+    if by_importance {
+        i64::from(p >= 0.5)
+    } else {
+        (p * 4.0).floor() as i64
+    }
 }
 
 /// The order of a finished list: complete rows first, then `order`'s tiebreak.
@@ -5027,8 +5034,9 @@ fn record_order(
         std::cmp::Ordering::Equal if order == RecordOrder::Papers => {
             let cites = |r: &Record| r.get("citations").parse::<u64>().unwrap_or(0);
             let year = |r: &Record| r.get("year").parse::<u32>().unwrap_or(0);
-            relevance_band(b)
-                .cmp(&relevance_band(a))
+            let by_importance = mission.ranked_by_importance;
+            relevance_band(b, by_importance)
+                .cmp(&relevance_band(a, by_importance))
                 .then(cites(b).cmp(&cites(a)))
                 .then(year(b).cmp(&year(a)))
         }
@@ -5179,6 +5187,10 @@ struct PaperPool {
     openalex_searches_left: usize,
     /// No query, order or page is left to read: no new candidate can come.
     exhausted: bool,
+    /// Planner-named papers still to look up, and whether the chosen query's
+    /// most-cited pages are still unread: where a list's landmarks come from.
+    named_lookups_pending: usize,
+    citation_pages_unread: bool,
 }
 
 /// Told to steer beside `PaperPool`.
@@ -5186,7 +5198,9 @@ const PAPER_POOL_NOTE: &str = "This is a paper list built from OpenAlex works an
      pages search found, each matched to its bibliographic record: a row is complete once its \
      work is judged on topic and within the constraints. `paper_pool` counts the works judged \
      and admitted and the OpenAlex pages read; when `paper_pool.exhausted` is true no further \
-     candidate can be fetched.";
+     candidate can be fetched. While `paper_pool.named_lookups_pending` is above zero or \
+     `paper_pool.citation_pages_unread` is true, the papers the request most likely means have \
+     not all been looked at yet.";
 
 /// The order an OpenAlex result list is read in: relevance finds the topic,
 /// citations the landmark papers relevance ranks below its near-namesakes.
@@ -5278,6 +5292,20 @@ impl OaCursor {
     fn exhausted(&self) -> bool {
         self.pos >= self.order.len()
     }
+
+    /// Are the chosen query's citation-ordered pages still being read?
+    fn citation_pages_open(&self) -> bool {
+        self.order
+            .first()
+            .is_some_and(|&q| self.next.contains_key(&(q, OaSort::Citations)))
+    }
+}
+
+/// May a paper list stop on reaching its target? Not while named papers wait
+/// for a lookup or the most-cited pages are unread, unless no search is left:
+/// L1 stopped after round 1 on 29 keyword matches without Groth16 (round 3).
+fn list_may_stop_on_target(named_pending: usize, citation_unread: bool, can_search: bool) -> bool {
+    !can_search || (named_pending == 0 && !citation_unread)
 }
 
 /// Works per OpenAlex result page on a paper list.
@@ -5326,6 +5354,30 @@ fn subject_constraint_question(j: usize) -> Value {
         ),
         "It restates the subject `topic` names, or a part of it.",
         "It adds a condition that a paper about `topic` could still fail.",
+    )
+}
+
+/// Is a constraint only an importance qualifier? L1x's "is a landmark paper on
+/// FHE" read `ambiguous` on 42 of 47 core rows (round 3): no record settles it.
+fn importance_constraint_question(j: usize) -> Value {
+    noul(
+        &format!(
+            "Is `constraints.c{j}` only a subjective judgement of importance (landmark, \
+             seminal, key, foundational, most relevant, influential) rather than a property a \
+             paper's bibliographic record or abstract could show it has or lacks?"
+        ),
+        "It only grades how important a paper is.",
+        "It names a checkable property: a date, venue, method, design, status or subject.",
+    )
+}
+
+/// Does the request rank by importance (landmark, seminal, key papers)?
+fn importance_request_question() -> Value {
+    noul(
+        "Does `request` ask for the most important papers of its subject (landmark, \
+         seminal, key, foundational, most influential) rather than any papers on it?",
+        "It asks for the most important ones.",
+        "It asks for papers on the subject without ranking them by importance.",
     )
 }
 
@@ -5535,8 +5587,8 @@ struct ScholarlyPlan {
     /// publication day and the OpenAlex work types the request limits to.
     before_date: Option<String>,
     work_types: Vec<String>,
-    /// Paper lists: titles (and years) the planner named, for exact lookup.
-    named_papers: Vec<(String, Option<u32>)>,
+    /// Paper lists: papers the planner named, each looked up and code-checked.
+    named_papers: Vec<NamedPaper>,
 }
 
 impl ScholarlyPlan {
@@ -5577,27 +5629,27 @@ struct PlannerScholarly {
     landmark_papers: Vec<PlannerPaper>,
 }
 
-/// A paper the planner names for a list: looked up by exact title, never trusted.
+/// A paper the planner names for a list: looked up by title, never trusted.
 #[derive(Debug, Default, Deserialize)]
 struct PlannerPaper {
     #[serde(default)]
     title: String,
     #[serde(default)]
     year: Option<u32>,
+    #[serde(default)]
+    first_author: Option<String>,
+}
+
+/// A planner-named paper as the list looks it up (`Scholar::find_named`).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct NamedPaper {
+    title: String,
+    year: Option<u32>,
+    first_author: Option<String>,
 }
 
 /// Papers the planner may name per list run.
 const NAMED_PAPERS_MAX: usize = 8;
-
-/// A named paper's lookup is the paper only when the years agree within two:
-/// an exact-title match alone took "Aurora" to a 1974 book (round 2, L1).
-fn named_paper_plausible(named: Option<u32>, found: Option<u32>) -> bool {
-    match (named, found) {
-        (None, _) => true,
-        (Some(n), Some(f)) => n.abs_diff(f) <= 2,
-        (Some(_), None) => false,
-    }
-}
 
 /// Code-built OpenAlex keyword candidates: anchors with the topic, the topic
 /// alone, the planner's search anchored. Duplicates and empties dropped.
@@ -5694,7 +5746,8 @@ fn scholarly_plan_prompt(request: &str, today: &str, list: bool) -> String {
          it allows among article, review, preprint, conference-paper, book-chapter (\"published \
          in peer-reviewed journals\" is [\"article\"]); else an empty list.\n\
          - landmark_papers: up to 8 papers this request asks for that you know exist, each with \
-         its exact title and year; else an empty list. Each is looked up and checked."
+         its exact title, year and first author's surname (null when unsure); else an empty \
+         list. Each is looked up and checked."
     } else {
         ""
     };
@@ -5750,9 +5803,10 @@ impl Scout {
                         "type": "object",
                         "properties": {
                             "title": {"type": "string"},
-                            "year": {"type": ["integer", "null"]}
+                            "year": {"type": ["integer", "null"]},
+                            "first_author": {"type": ["string", "null"]}
                         },
-                        "required": ["title", "year"],
+                        "required": ["title", "year", "first_author"],
                         "additionalProperties": false
                     }
                 });
@@ -5888,8 +5942,16 @@ impl Scout {
             named_papers: if list {
                 raw.landmark_papers
                     .iter()
-                    .map(|p| (crate::scholar::clean_meta_text(&p.title, 300), p.year))
-                    .filter(|(t, _)| t.split_whitespace().count() >= 2)
+                    .map(|p| NamedPaper {
+                        title: crate::scholar::clean_meta_text(&p.title, 300),
+                        year: p.year,
+                        first_author: p
+                            .first_author
+                            .as_deref()
+                            .map(|a| crate::scholar::clean_meta_text(a, 80))
+                            .filter(|a| !a.is_empty()),
+                    })
+                    .filter(|p| p.title.split_whitespace().count() >= 2)
                     .take(NAMED_PAPERS_MAX)
                     .collect()
             } else {
@@ -6863,6 +6925,8 @@ impl Scout {
             paper_list: false,
             wants_retracted: false,
             subject_constraints: Vec::new(),
+            importance_constraints: Vec::new(),
+            ranked_by_importance: false,
             term_question: false,
         };
 
@@ -7301,6 +7365,8 @@ impl Scout {
             paper_list: false,
             wants_retracted: false,
             subject_constraints: Vec::new(),
+            importance_constraints: Vec::new(),
+            ranked_by_importance: false,
             term_question: false,
         };
         let new_mission = carried_from_first_parse(new_mission, prev);
@@ -8607,6 +8673,28 @@ struct PaperRun {
     out_of_dates: usize,
 }
 
+/// Which planner-named papers the list lacks: not in the index by title, year
+/// and author, or never looked up (no search left).
+fn named_papers_note(missing: &[String], unasked: &[NamedPaper]) -> Option<String> {
+    let quote = |t: &str| format!("\"{t}\"");
+    let mut parts: Vec<String> = Vec::new();
+    if !missing.is_empty() {
+        let titles: Vec<String> = missing.iter().map(|t| quote(t)).collect();
+        parts.push(format!(
+            "Papers the planner named, not found in OpenAlex by title, year and first author: {}.",
+            titles.join("; ")
+        ));
+    }
+    if !unasked.is_empty() {
+        let titles: Vec<String> = unasked.iter().map(|p| quote(&p.title)).collect();
+        parts.push(format!(
+            "Papers the planner named, not looked up (no search left): {}.",
+            titles.join("; ")
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 /// Why a paper list stopped, for the report.
 fn paper_stop_note(reason: &str) -> String {
     format!("Stopped: {reason}.")
@@ -8643,6 +8731,9 @@ impl Scout {
         let cap = self.t().openalex_list_cap(self.scholar.has_key());
         let mut title_left = cap / 2;
         let mut versions_left = cap / 5;
+        // Named papers not yet answered: a lookup refused or failed is retried.
+        let mut named_todo: Vec<NamedPaper> = plan.named_papers.clone();
+        let mut named_missing: Vec<String> = Vec::new();
         let mut history: Vec<RoundSnapshot> = Vec::new();
         let mut oa_pages = 0usize;
         let mut barren_rounds = 0usize;
@@ -8667,7 +8758,15 @@ impl Scout {
             } else {
                 Vec::new()
             };
-            if slots.is_empty() && web_queries.is_empty() {
+            // Named papers come first: they are the landmarks a request means.
+            let named: Vec<NamedPaper> = if self.scholar.budget.can_search() {
+                let n = named_todo.len().min(title_left);
+                title_left -= n;
+                named_todo.drain(..n).collect()
+            } else {
+                Vec::new()
+            };
+            if slots.is_empty() && web_queries.is_empty() && named.is_empty() {
                 stop = "every OpenAlex query and page this run could read was read";
                 break;
             }
@@ -8714,13 +8813,6 @@ impl Scout {
                         .map(|(meta, link)| PaperCandidate { meta, link }),
                 );
             }
-            // Named papers come first: they are the landmarks a request means.
-            let named: Vec<(String, Option<u32>)> = if round == 1 {
-                plan.named_papers.iter().take(title_left).cloned().collect()
-            } else {
-                Vec::new()
-            };
-            title_left -= named.len();
             let mut routes: Vec<(String, crate::scholar::PaperRoute, String)> = Vec::new();
             for h in web.iter().flat_map(|(_, hits)| hits) {
                 let Some(route) = crate::scholar::paper_route(&h.url) else {
@@ -8751,24 +8843,30 @@ impl Scout {
             .await;
             let web_papers = resolved.iter().flatten().count();
             let mut named_found = 0usize;
-            if !named.is_empty() {
-                let found = futures::future::join_all(
-                    named
-                        .iter()
-                        .map(|(title, _)| self.scholar.resolve("", title)),
-                )
-                .await;
-                for ((_, year), meta) in named.iter().zip(found) {
-                    let Some(meta) = meta.filter(|m| !m.title.is_empty()) else {
-                        continue;
-                    };
-                    if named_paper_plausible(*year, meta.year) {
+            let found = futures::future::join_all(named.iter().map(|p| {
+                self.scholar
+                    .find_named(&p.title, p.year, p.first_author.as_deref())
+            }))
+            .await;
+            let named_asked = named.len();
+            for (p, got) in named.into_iter().zip(found) {
+                match got {
+                    crate::scholar::Named::Found(meta) => {
                         named_found += 1;
                         let link = meta.landing_url.clone().unwrap_or_default();
-                        cands.push(PaperCandidate { meta, link });
+                        cands.push(PaperCandidate { meta: *meta, link });
+                    }
+                    crate::scholar::Named::Missing => {
+                        tracing::info!(title = %p.title, year = ?p.year, author = ?p.first_author, "named paper not found");
+                        named_missing.push(p.title);
+                    }
+                    crate::scholar::Named::Unasked => {
+                        title_left += 1;
+                        named_todo.push(p);
                     }
                 }
             }
+            report.stats.named_papers_found += named_found;
             for ((url, ..), meta) in routes.iter().zip(resolved) {
                 // A status-only record (Crossref answered, OpenAlex did not) names no work.
                 if let Some(meta) = meta.filter(|m| !m.title.is_empty()) {
@@ -8837,8 +8935,9 @@ impl Scout {
                 round,
                 openalex_pages = slots.len(),
                 web_papers,
-                named = named.len(),
+                named = named_asked,
                 named_found,
+                named_pending = named_todo.len(),
                 judged = run.judged,
                 admitted = admitted_now,
                 contradicted,
@@ -8907,11 +9006,15 @@ impl Scout {
                 report.stats.pages_fetched,
                 run.store.len(),
             );
-            if mission.satisfied_by(complete_now) {
+            let can_search = self.scholar.budget.can_search();
+            let citation_unread = cursor.citation_pages_open();
+            if mission.satisfied_by(complete_now)
+                && list_may_stop_on_target(named_todo.len(), citation_unread, can_search)
+            {
                 stop = "the list reached its target of complete papers";
                 break;
             }
-            let exhausted_now = cursor.exhausted() || !self.scholar.budget.can_search();
+            let exhausted_now = cursor.exhausted() || !can_search;
             history.push(RoundSnapshot {
                 round,
                 found: run.store.len(),
@@ -8928,6 +9031,8 @@ impl Scout {
                     openalex_pages: oa_pages,
                     openalex_searches_left: cap.saturating_sub(self.scholar.budget.searches()),
                     exhausted: exhausted_now,
+                    named_lookups_pending: if can_search { named_todo.len() } else { 0 },
+                    citation_pages_unread: can_search && citation_unread,
                 };
                 if let Some(s) = self
                     .timed(
@@ -8994,6 +9099,10 @@ impl Scout {
         let complete_final = records.iter().filter(|r| is_complete(r, mission)).count();
         rank_records(&mut records, mission, RecordOrder::Papers);
         report.notes.push(paper_stop_note(stop));
+        if let Some(note) = named_papers_note(&named_missing, &named_todo) {
+            report.notes.push(note);
+        }
+        report.stats.named_papers_missing = named_missing;
         if implied_target && let Some(t) = mission.target_count {
             records.truncate(t);
             report.notes.push(implied_target_note(records.len()));
@@ -12518,8 +12627,12 @@ impl Scout {
                 ),
             ),
         ];
+        qs.push(("importance".into(), importance_request_question()));
         qs.extend(
             (0..m.constraints.len()).map(|j| (format!("s{j}"), subject_constraint_question(j))),
+        );
+        qs.extend(
+            (0..m.constraints.len()).map(|j| (format!("i{j}"), importance_constraint_question(j))),
         );
         let state = json!({
             "request": m.query,
@@ -12551,12 +12664,19 @@ impl Scout {
                 .enumerate()
                 .map(|(j, c)| carries_constraint(&m.topic, c) && held(&format!("s{j}")))
                 .collect();
+            m.importance_constraints = (0..m.constraints.len())
+                .map(|j| held(&format!("i{j}")))
+                .collect();
+            m.ranked_by_importance =
+                held("importance") || m.importance_constraints.iter().any(|&b| b);
             m.fields = fold_paper_fields(&m.fields);
             m.entity_field = "title".into();
             tracing::info!(
                 fields = ?m.fields,
                 wants_retracted = m.wants_retracted,
                 subject_constraints = ?m.subject_constraints,
+                importance_constraints = ?m.importance_constraints,
+                ranked_by_importance = m.ranked_by_importance,
                 "paper list"
             );
         }
@@ -12575,7 +12695,12 @@ impl Scout {
             return (0, 0, vec![0; mission.constraints.len()]);
         }
         let topic = goal_topic(mission);
-        let is_subject = |j: usize| mission.subject_constraints.get(j) == Some(&true);
+        // An importance qualifier is judged like a subject constraint: no record
+        // can settle it, so it only ranks.
+        let is_subject = |j: usize| {
+            mission.subject_constraints.get(j) == Some(&true)
+                || mission.importance_constraints.get(j) == Some(&true)
+        };
         let questions_of = |r: usize| -> Vec<(String, Value)> {
             let rec = &recs[r].1;
             let mut facts: Vec<String> = PAPER_FIELDS
@@ -23279,12 +23404,43 @@ mod tests {
     }
 
     #[test]
-    fn a_named_paper_counts_only_with_a_plausible_year_and_subjects_are_nominated_by_words() {
-        assert!(named_paper_plausible(Some(2016), Some(2016)));
-        assert!(named_paper_plausible(Some(2018), Some(2019)));
-        assert!(!named_paper_plausible(Some(2019), Some(1974)));
-        assert!(!named_paper_plausible(Some(2019), None));
-        assert!(named_paper_plausible(None, Some(1974)));
+    fn a_list_waits_for_its_landmarks_and_subjects_are_nominated_by_words() {
+        assert_eq!(named_papers_note(&[], &[]), None);
+        let unasked = [NamedPaper {
+            title: "Nova".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            named_papers_note(&["Marlin".into()], &unasked).as_deref(),
+            Some(
+                "Papers the planner named, not found in OpenAlex by title, year and first \
+                 author: \"Marlin\". Papers the planner named, not looked up (no search left): \
+                 \"Nova\"."
+            )
+        );
+        assert!(list_may_stop_on_target(0, false, true));
+        assert!(
+            !list_may_stop_on_target(2, false, true),
+            "named lookups pending"
+        );
+        assert!(
+            !list_may_stop_on_target(0, true, true),
+            "citation pages unread"
+        );
+        assert!(
+            list_may_stop_on_target(3, true, false),
+            "nothing left to search with"
+        );
+        // The chosen query's citation order stays open until it closes.
+        let mut c = OaCursor::new(2, 1);
+        assert!(c.citation_pages_open());
+        c.record(1, OaSort::Citations, 1, OA_PER_PAGE as usize, 3);
+        assert!(
+            c.citation_pages_open(),
+            "a full page with admissions reads on"
+        );
+        c.record(1, OaSort::Citations, 2, OA_PER_PAGE as usize, 0);
+        assert!(!c.citation_pages_open());
         // L5's restated subject is nominated; L2's venue and dates never are.
         let l5 = "academic papers on difference-in-differences with staggered treatment \
                   adoption and heterogeneous treatment effects";
@@ -23774,10 +23930,15 @@ mod tests {
             openalex_pages: 4,
             openalex_searches_left: 26,
             exhausted: true,
+            named_lookups_pending: 2,
+            citation_pages_unread: false,
         };
         let v = serde_json::to_value(pool).unwrap();
         assert_eq!(v["exhausted"], true);
         assert!(PAPER_POOL_NOTE.contains("paper_pool.exhausted"));
+        assert_eq!(v["named_lookups_pending"], 2);
+        assert!(PAPER_POOL_NOTE.contains("paper_pool.named_lookups_pending"));
+        assert!(PAPER_POOL_NOTE.contains("paper_pool.citation_pages_unread"));
         let mut m = mission_with("trials", &[], &["paper_title", "doi", "main_finding"]);
         m.fields = fold_paper_fields(&m.fields);
         assert_eq!(abstract_fields(&m), ["main_finding"]);
@@ -23884,6 +24045,13 @@ mod tests {
         let names: Vec<&str> = rs.iter().map(|r| r.get("name")).collect();
         // 0.75 and up is one band: citations, then the newer year, decide.
         assert_eq!(names, ["bacon", "cited", "new", "old", "edge"]);
+        // Ranked by importance, every on-topic work competes on citations.
+        let mut m = m;
+        m.ranked_by_importance = true;
+        rs.push(row("off", 0.3, "99999", "2020"));
+        rank_records(&mut rs, &m, RecordOrder::Papers);
+        let names: Vec<&str> = rs.iter().map(|r| r.get("name")).collect();
+        assert_eq!(names, ["edge", "bacon", "cited", "new", "old", "off"]);
     }
 
     #[test]

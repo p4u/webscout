@@ -541,6 +541,8 @@ mod tests {
                 paper_list: false,
                 wants_retracted: false,
                 subject_constraints: Vec::new(),
+                importance_constraints: Vec::new(),
+                ranked_by_importance: false,
                 term_question: false,
             },
             outcome: Outcome::Partial,

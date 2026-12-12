@@ -208,6 +208,16 @@ pub struct Mission {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subject_constraints: Vec<bool>,
 
+    /// Paper lists, per constraint (Jev): a subjective importance qualifier
+    /// ("landmark", "seminal"), a ranking hint and no membership test.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub importance_constraints: Vec<bool>,
+
+    /// Paper lists (Jev): the request wants the most important papers, so
+    /// citations weigh more in the order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ranked_by_importance: bool,
+
     /// Asks whether a term or concept is known in the literature (Jev, parse
     /// audit): only then does an academic answer run the term check.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1145,6 +1155,12 @@ pub struct Stats {
     /// OpenAlex kept answering 429 after backing off; that call kind stopped this run.
     #[serde(default)]
     pub openalex_throttled: bool,
+    /// Paper lists: planner-named papers looked up and found, and the titles
+    /// the index answered without (code-checked title, year and author).
+    #[serde(default)]
+    pub named_papers_found: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_papers_missing: Vec<String>,
     /// 429s from OpenAlex, Crossref or NCBI this run, and the time spent backing off.
     #[serde(default)]
     pub scholarly_429s: usize,
