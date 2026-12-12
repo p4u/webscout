@@ -914,6 +914,7 @@ pub struct OpenAlexBudget {
     used: AtomicUsize,
     micro_usd: AtomicU64,
     throttled: AtomicBool,
+    reserved: AtomicBool,
 }
 
 impl OpenAlexBudget {
@@ -921,12 +922,21 @@ impl OpenAlexBudget {
         self.cap.store(cap, Ordering::Relaxed);
     }
 
+    /// Hold the last search back (the term check, which runs after the
+    /// rounds), or release it.
+    pub fn reserve_one(&self, on: bool) {
+        self.reserved.store(on, Ordering::Relaxed);
+    }
+
     /// Take one billed search, or refuse: cap spent or breaker open.
     pub fn try_spend(&self) -> bool {
         if self.throttled() {
             return false;
         }
-        let cap = self.cap.load(Ordering::Relaxed);
+        let cap = self
+            .cap
+            .load(Ordering::Relaxed)
+            .saturating_sub(usize::from(self.reserved.load(Ordering::Relaxed)));
         let mut used = self.used.load(Ordering::Relaxed);
         while used < cap {
             match self.used.compare_exchange_weak(
@@ -1819,6 +1829,13 @@ mod tests {
         b.record_cost(None);
         b.record_cost(Some(0.0025));
         assert!((b.usd() - 0.0035).abs() < 1e-9);
+        // A reserved search is held back until released.
+        let r = OpenAlexBudget::default();
+        r.set_cap(2);
+        r.reserve_one(true);
+        assert!(r.try_spend() && !r.try_spend());
+        r.reserve_one(false);
+        assert!(r.try_spend() && !r.try_spend());
         let c = OpenAlexBudget::default();
         c.set_cap(4);
         c.trip();
