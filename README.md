@@ -1198,11 +1198,11 @@ line, flushed as it happens.  `type` says what each line is.
 
 | `type` | When | Carries |
 |---|---|---|
-| `accepted` | once, first | `run_id`, `query`, `started_at` |
+| `accepted` | once, first | `run_id`, `query`, `started_at`; `follow_up_of` when the server honoured one |
 | `progress` | round starts, stage transitions | `stage`, `round`, `message`, `counts` |
 | `usage` | about once a second, and once more before the ending | tokens and cost so far |
 | `stats` | once, at the end | the five coarse counters |
-| `result` / `error` | exactly one, last | the payload, or why there isn't one |
+| `result` / `error` | exactly one, last | the payload (with `run_id`, and `follow_up` for a follow-up), or why there isn't one |
 
 The `usage` event is what the UI's token meter is made of:
 
@@ -1290,6 +1290,41 @@ its setup snippet sets `"timeout": 90000`.
 the request asked for (50 if it named no number), complete ones first; `limit: 0`
 returns all. A 342-row harvest rendered whole was 52,789 characters, past Claude
 Code's tool-output limit. Exports via `format` are never cut.
+
+## Follow-up questions
+
+Any finished run, answer or list, can be followed up: "Who is ANFAC's director
+general?" then "and since when?", or a list of colleges then "which of these are in
+Zaragoza?". Follow-ups chain, up to 20 runs per conversation.
+
+- **Web UI**: a follow-up box sits under the last answer; turns stack above it, each
+  with its own sources. A finished conversation's URL is `?run=<id>`, and reloading
+  it restores every turn without running anything. The main search box starts a new
+  conversation.
+- **HTTP**: `POST /api/search` with `"follow_up_of": "<run id>"` beside `query`.
+  An unknown or pruned parent is a 404, a malformed id or a conversation already 20
+  runs deep a 400, a parent still running (or one that failed) a 409, all before
+  anything streams. `GET /api/runs/{run_id}/thread` returns
+  `{"turns": [...], "complete": bool}`, oldest first; `complete` is false when the
+  oldest turns were pruned.
+- **MCP**: `search` / `start_search` take `follow_up_of: <request_id>`.
+
+What a follow-up does: the planner rewrites it as a standalone question from the last
+four turns, and Jev audits that rewrite (a rewrite Jev does not confirm is answered,
+noted, and reported `partial` at most; the bare follow-up is never searched). The
+earlier answers are injection-screened before any prompt sees them, with
+unsupported sentences and citation markers removed, and reach the writer only as
+context it may not cite. The evidence of the last four turns, plus the rows of the
+nearest list in the conversation, is re-screened against the new question; when it
+answers every part, no new search runs. A time-sensitive question whose evidence was
+read on an earlier day always searches. A question about an earlier list ("which of
+these…") is routed by Jev to an answer read from that list; a request for new items or
+fields ("now find their phone numbers") runs as a new list. A list too long to read
+whole is answered `partial`, with the coverage stated.
+
+Threads outlive a restart only with `WEBSCOUT_DATA_DIR`: UI and MCP runs are both kept
+in `<data dir>/reports` (newest 500), so a long conversation loses its oldest turns
+first.
 
 ## Building
 
@@ -1526,6 +1561,7 @@ src/browser.rs     obscura subprocess batches, plain-HTTP pre-filter, link extra
 src/search_cache.rs  on-disk cache for search-lane responses; SHA-256 keyed, 6h TTL
 src/candidates.rs  regex candidate extraction and normalization for email, URL, phone
 src/scout.rs       the loop: plan, triage, screen, extract, verify, enrich, replan
+src/thread.rs      follow-ups: thread walk, carried passages, earlier list as passages
 src/output.rs      five renderers; per-field provenance columns in CSV
 src/api.rs         the --api HTTP server: options catalogue, NDJSON search stream, downloads
 src/mcp.rs         the MCP server at /mcp: bearer token, background search jobs, tools
