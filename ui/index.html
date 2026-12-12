@@ -175,6 +175,9 @@
 
       <main class="main" id="main">
         <div class="stack" id="view-search" role="tabpanel" aria-labelledby="tab-search">
+          <!-- Earlier turns of the conversation, oldest first. -->
+          <div class="thread" id="thread" hidden></div>
+
           <section class="panel panel--error" id="error-panel" hidden role="alert" aria-live="assertive">
             <div class="panel__row">
               <svg class="panel__icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7.5v5.5M12 16.2v.1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -199,6 +202,10 @@
 
 
           <section class="reply" id="result" hidden aria-label="Result">
+            <div class="turn__ask" id="turn-ask" hidden>
+              <p class="turn__q" id="turn-question"></p>
+              <p class="turn__standalone" id="turn-standalone" hidden></p>
+            </div>
             <div class="reply__head">
               <span class="reply__badge" aria-hidden="true">
                 <svg viewBox="0 0 24 24"><path d="M12 2.5l2.4 1.8 3-.1.9 2.8 2.4 1.8-.9 2.8.9 2.8-2.4 1.8-.9 2.8-3-.1L12 21.5l-2.4-1.8-3 .1-.9-2.8-2.4-1.8.9-2.8-.9-2.8 2.4-1.8.9-2.8 3 .1z" fill="currentColor"/><path d="M8.3 12.2l2.5 2.5 5-5" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -235,6 +242,12 @@
               <ul id="quarantine-list"></ul>
             </div>
           </section>
+
+          <form class="followup" id="followup-form" hidden>
+            <label class="sr-only" for="followup-input">Ask a follow-up</label>
+            <input class="field__input followup__input" id="followup-input" type="text" autocomplete="off" placeholder="Ask a follow-up" />
+            <button type="submit" class="btn btn--tonal" id="followup-send">Ask</button>
+          </form>
         </div>
 
         <!-- Filled by src/stats.js the first time the tab is opened. -->

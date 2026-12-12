@@ -2972,3 +2972,52 @@ a.source__title:hover {
     padding: 24px 8px;
   }
 }
+
+/* Follow-ups: earlier turns stacked above the live one, and the box under it. */
+.thread {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.turn__ask {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.turn__q {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.turn__standalone {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+/* The card is a stretching flex column: keep the badge a pill, as in the live turn. */
+.turn > .outcome {
+  align-self: flex-start;
+}
+
+.turn__sources summary {
+  cursor: pointer;
+  font-size: 14px;
+  color: var(--ink-2);
+}
+
+.followup {
+  display: flex;
+  gap: 8px;
+}
+
+.followup__input {
+  flex: 1;
+  height: 40px;
+  border-radius: var(--radius);
+}

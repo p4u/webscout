@@ -5,6 +5,7 @@ import {
   fetchMcpInfo,
   fetchOptions,
   fetchSession,
+  fetchThread,
   login as apiLogin,
   logout as apiLogout,
   streamSearch,
@@ -61,6 +62,13 @@ const el = {
   meterNote: $('meter-note'),
   usageRows: $('usage-rows'),
   usageTotal: $('usage-total'),
+
+  thread: $('thread'),
+  turnAsk: $('turn-ask'),
+  turnQuestion: $('turn-question'),
+  turnStandalone: $('turn-standalone'),
+  followupForm: $('followup-form'),
+  followupInput: $('followup-input'),
 
   result: $('result'),
   outcome: $('outcome'),
@@ -164,6 +172,11 @@ const state = {
   // Incremented on every run. A late event from a superseded run is ignored rather
   // than allowed to overwrite the current one.
   token: 0,
+
+  // The conversation: earlier turns shown in #thread, oldest first, and the
+  // finished turn in the live result panel. Each is { runId, query, result }.
+  thread: [],
+  current: null,
 };
 
 // ---------------------------------------------------------------- bootstrap
@@ -188,8 +201,17 @@ async function init() {
   applyView(viewFromHash());
   await loadOptions();
 
+  // ?run=<id> restores a finished conversation without running anything; it
+  // wins over ?q=, which would re-run (and bill) the first search.
+  const params = new URLSearchParams(location.search);
+  const runParam = params.get('run');
+  if (runParam && runParam.trim()) {
+    await restoreThread(runParam.trim());
+    return;
+  }
+
   // ?q=... makes a search linkable and re-runnable.
-  const initial = new URLSearchParams(location.search).get('q');
+  const initial = params.get('q');
   if (initial && initial.trim()) {
     el.query.value = initial;
     el.clearQuery.hidden = false;
@@ -276,6 +298,27 @@ function wireStaticHandlers() {
 
   el.stop.addEventListener('click', () => stopRun());
 
+  el.followupForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const parent = threadTail();
+    const question = el.followupInput.value.trim();
+    if (state.running || !parent || !question) return;
+    el.followupInput.value = '';
+    void run(question, { followUpOf: parent });
+  });
+
+  // A citation in an earlier turn opens that turn's sources at the page it names.
+  el.thread.addEventListener('click', (event) => {
+    const cite = event.target.closest?.('a.cite');
+    if (!cite) return;
+    event.preventDefault();
+    const item = document.getElementById(cite.dataset.source);
+    if (!item) return;
+    const details = item.closest('details');
+    if (details) details.open = true;
+    item.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  });
+
   el.reset.addEventListener('click', () => {
     state.controls?.reset();
     updateChangedCount();
@@ -313,7 +356,7 @@ function wireStaticHandlers() {
     if (!cite) return;
     event.preventDefault();
     setSourcesOpen(true);
-    const item = document.getElementById(`source-${cite.dataset.source}`);
+    const item = document.getElementById(cite.dataset.source);
     if (!item) return;
     item.scrollIntoView({ behavior: 'smooth', block: 'center' });
     item.classList.remove('is-flash');
@@ -396,7 +439,12 @@ function setToolsOpen(open) {
 
 // ----------------------------------------------------------------- the run
 
-async function run(rawQuery) {
+/**
+ * Start a run. A plain run starts a new conversation; `followUpOf` (the last
+ * turn's run id) continues the current one, and its turn moves up into the
+ * thread first.
+ */
+async function run(rawQuery, { followUpOf = null } = {}) {
   const query = rawQuery.trim();
   if (!query) {
     el.query.focus();
@@ -405,13 +453,25 @@ async function run(rawQuery) {
   }
 
   clearError();
+  if (followUpOf) {
+    if (state.current) appendTurn(state.current);
+    state.current = null;
+  } else {
+    resetThread();
+  }
   hideResult();
   state.lastQuery = query;
-  try {
-    history.replaceState(null, '', `?q=${encodeURIComponent(query)}${location.hash}`);
-  } catch {
-    /* file:// or a sandboxed frame — the URL is cosmetic */
+  // ?q= only while a conversation's first run is in flight; a follow-up keeps
+  // the ?run= of the turn it continues until its own result arrives.
+  if (!followUpOf) {
+    try {
+      history.replaceState(null, '', `?q=${encodeURIComponent(query)}${location.hash}`);
+    } catch {
+      /* file:// or a sandboxed frame — the URL is cosmetic */
+    }
   }
+  el.turnQuestion.textContent = query;
+  el.turnAsk.hidden = state.thread.length === 0;
 
   const options = state.controls?.changed() ?? {};
   state.lastFormat = String(state.controls?.get('format') ?? 'markdown');
@@ -439,10 +499,21 @@ async function run(rawQuery) {
   let loginNeeded = false;
 
   try {
-    for await (const event of streamSearch({ query, options, signal: controller.signal })) {
+    for await (const event of streamSearch({
+      query,
+      options,
+      followUpOf,
+      signal: controller.signal,
+    })) {
       if (!current()) return; // stopped or superseded; the reader is cancelled on exit
       switch (event.type) {
         case 'accepted':
+          // An older server ignores follow_up_of and would search the bare
+          // follow-up: stop before it spends anything.
+          if (followUpOf && event.follow_up_of !== followUpOf) {
+            controller.abort(new DOMException('no follow-up support', 'AbortError'));
+            throw new ApiError('This server does not support follow-ups; reload the page.');
+          }
           state.lastRunId = event.run_id ?? null;
           logLine('accepted', `Run accepted${event.run_id ? ` (${event.run_id})` : ''}`);
           setStatus('Searching…');
@@ -461,6 +532,18 @@ async function run(rawQuery) {
         case 'result':
           sawTerminal = true;
           showResult(event);
+          state.current = { runId: state.lastRunId, query, result: event };
+          if (state.lastRunId) {
+            try {
+              history.replaceState(
+                null,
+                '',
+                `?run=${encodeURIComponent(state.lastRunId)}${location.hash}`,
+              );
+            } catch {
+              /* cosmetic */
+            }
+          }
           break;
         case 'error':
           sawTerminal = true;
@@ -488,7 +571,7 @@ async function run(rawQuery) {
     } else {
       setStatus('Failed');
       logLine('error', messageOf(err));
-      showError(titleFor(err), messageOf(err), () => void run(state.lastQuery));
+      showError(titleFor(err), messageOf(err), () => void run(query, { followUpOf }));
     }
   } finally {
     if (current()) finishRun();
@@ -496,8 +579,131 @@ async function run(rawQuery) {
 
   if (loginNeeded) {
     await requireLogin();
-    if (current() && !state.running) void run(query);
+    if (current() && !state.running) void run(query, { followUpOf });
   }
+}
+
+/** The run a follow-up continues: the live turn, else the last earlier one. */
+function threadTail() {
+  return state.current?.runId ?? state.thread.at(-1)?.runId ?? null;
+}
+
+function resetThread() {
+  state.thread = [];
+  state.current = null;
+  el.thread.replaceChildren();
+  el.thread.hidden = true;
+  el.followupForm.hidden = true;
+  el.turnAsk.hidden = true;
+}
+
+/** Move a finished turn into the thread, above the live panel. */
+function appendTurn(turn) {
+  const index = state.thread.length;
+  state.thread.push(turn);
+  el.thread.appendChild(renderTurn(turn, index));
+  el.thread.hidden = false;
+}
+
+/** An earlier turn: question, how it was read, answer and its own sources. */
+function renderTurn({ query, result }, index) {
+  const outcome = String(result.outcome ?? 'complete').toLowerCase();
+  const sources = Array.isArray(result.sources) ? result.sources : [];
+  const prefix = `source-${index}-`;
+  const section = document.createElement('section');
+  section.className = 'reply turn';
+  section.dataset.outcome = outcome;
+  section.setAttribute('aria-label', `Earlier question ${index + 1}`);
+
+  const ask = document.createElement('div');
+  ask.className = 'turn__ask';
+  const q = document.createElement('p');
+  q.className = 'turn__q';
+  q.textContent = query;
+  ask.appendChild(q);
+  const line = standaloneLine(result);
+  if (line) {
+    const s = document.createElement('p');
+    s.className = 'turn__standalone';
+    s.textContent = line;
+    ask.appendChild(s);
+  }
+
+  const badge = document.createElement('span');
+  badge.className = 'outcome';
+  badge.dataset.outcome = outcome;
+  badge.textContent = OUTCOME_LABEL[outcome] ?? outcome;
+
+  const prose = document.createElement('article');
+  prose.className = 'prose reply__body';
+  const body = typeof result.body === 'string' ? result.body : '';
+  prose.innerHTML = body.trim()
+    ? renderMarkdown(body)
+    : `<p class="reply__empty">${escapeText(emptyText(result))}</p>`;
+  linkCitations(prose, sources, prefix);
+  wrapTables(prose);
+  section.append(ask, badge, prose);
+
+  if (sources.length) {
+    const details = document.createElement('details');
+    details.className = 'turn__sources';
+    const summary = document.createElement('summary');
+    summary.textContent = `Sources (${sources.length})`;
+    const list = document.createElement('ol');
+    list.className = 'sources__list';
+    sources.forEach((source, i) => {
+      list.appendChild(sourceItem(source, `${prefix}${i + 1}`, i + 1));
+    });
+    details.append(summary, list);
+    section.appendChild(details);
+  }
+  return section;
+}
+
+/** "Asked as a follow-up; answered as: …", or '' for a first question. */
+function standaloneLine(result) {
+  const standalone = result?.follow_up?.standalone;
+  return typeof standalone === 'string' && standalone.trim()
+    ? `Asked as a follow-up; answered as: ${standalone.trim()}`
+    : '';
+}
+
+/** Show a stored conversation from a `?run=` link. Starts no run. */
+async function restoreThread(runId) {
+  let data;
+  try {
+    data = await fetchThread(runId);
+  } catch (err) {
+    if (isLoginRequired(err)) {
+      await requireLogin();
+      return restoreThread(runId);
+    }
+    el.query.value = '';
+    el.clearQuery.hidden = true;
+    if (err?.status === 404) {
+      showError('This conversation is no longer stored', 'Start a new search above.');
+    } else {
+      showError('Could not load the conversation', messageOf(err), () => void restoreThread(runId));
+    }
+    return;
+  }
+  const turns = Array.isArray(data?.turns) ? data.turns : [];
+  if (!turns.length) {
+    showError('This conversation is no longer stored', 'Start a new search above.');
+    return;
+  }
+  resetThread();
+  clearError();
+  for (const t of turns.slice(0, -1)) appendTurn({ runId: t.run_id, query: t.query, result: t });
+  const last = turns[turns.length - 1];
+  state.lastRunId = last.run_id ?? null;
+  state.lastQuery = String(last.query ?? '');
+  el.turnQuestion.textContent = state.lastQuery;
+  el.turnAsk.hidden = state.thread.length === 0;
+  setPhase('done');
+  showResult({ ...last, content: typeof last.body === 'string' ? last.body : '' });
+  state.current = { runId: state.lastRunId, query: state.lastQuery, result: last };
+  if (data.complete === false) toast('The first turns of this conversation are no longer stored.');
 }
 
 /** Stop is immediate: the UI settles now, the aborted stream unwinds on its own. */
@@ -513,6 +719,8 @@ function stopRun() {
 function finishRun() {
   stopTimer();
   setRunning(false);
+  // A failed follow-up can be asked again of the turn it continued.
+  el.followupForm.hidden = !threadTail();
   state.controller = null;
   el.activity.dataset.live = 'false';
   el.meter.dataset.live = 'false';
@@ -634,6 +842,13 @@ function showResult(event) {
   state.lastFormat = format;
   state.lastStats = { ...(state.lastStats ?? {}), ...(event.stats ?? {}) };
 
+  // This turn's source ids: `source-<turn>-<n>`, unique across the thread.
+  const prefix = `source-${state.thread.length}-`;
+  const line = standaloneLine(event);
+  el.turnStandalone.textContent = line;
+  el.turnStandalone.hidden = !line;
+  if (line) el.turnAsk.hidden = false;
+
   el.result.dataset.outcome = outcome;
   el.outcome.dataset.outcome = outcome;
   el.outcome.textContent = OUTCOME_LABEL[outcome] ?? outcome;
@@ -654,19 +869,20 @@ function showResult(event) {
     el.prose.innerHTML = body.trim()
       ? renderMarkdown(body)
       : `<p class="reply__empty">${escapeText(emptyText(event))}</p>`;
-    linkCitations(el.prose, sources);
+    linkCitations(el.prose, sources, prefix);
   } else {
     el.prose.innerHTML = renderPlain(content, format === 'jsonl' ? 'json' : format);
   }
   wrapTables(el.prose);
 
-  renderSources(sources, Array.isArray(event.quarantined) ? event.quarantined : []);
+  renderSources(sources, Array.isArray(event.quarantined) ? event.quarantined : [], prefix);
   renderTook(state.lastStats);
 
   renderDownloads();
   el.copy.disabled = content.length === 0;
 
   el.result.hidden = false;
+  el.followupForm.hidden = false;
   setStatus(`Finished · ${(OUTCOME_LABEL[outcome] ?? outcome).toLowerCase()}`);
   // Give the answer the page; the log stays one click away.
   setActivityLogOpen(false);
@@ -711,7 +927,7 @@ function escapeText(text) {
  * only, so nothing the sanitiser removed can come back, and leaves code and
  * existing links alone.
  */
-function linkCitations(root, sources) {
+function linkCitations(root, sources, prefix = 'source-') {
   if (!sources.length) return;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode: (node) =>
@@ -736,8 +952,8 @@ function linkCitations(root, sources) {
       if (!(last > 0 && /^\s*,?\s*$/.test(between))) frag.append(between);
       const a = document.createElement('a');
       a.className = 'cite';
-      a.href = `#source-${n}`;
-      a.dataset.source = String(n);
+      a.href = `#${prefix}${n}`;
+      a.dataset.source = `${prefix}${n}`;
       a.textContent = String(n);
       a.title = source.title || hostOf(source.url);
       frag.append(a);
@@ -755,6 +971,14 @@ function hostOf(url) {
   } catch {
     return String(url ?? '');
   }
+}
+
+/** Webscout's own earlier list: exactly the CSV download path the server writes. */
+function isEarlierList(url) {
+  return (
+    typeof url === 'string' &&
+    /^\/api\/runs\/[A-Za-z0-9_-]{1,64}\/download\?format=csv(#rows-\d+-\d+)?$/.test(url)
+  );
 }
 
 /** Only web links become clickable; anything else is shown as text. */
@@ -807,67 +1031,12 @@ function colourOf(host) {
   return FAVICON_COLOURS[h % FAVICON_COLOURS.length];
 }
 
-function renderSources(sources, quarantined) {
+function renderSources(sources, quarantined, prefix = 'source-') {
   el.sourcesList.replaceChildren();
   el.quarantineList.replaceChildren();
 
   sources.forEach((source, i) => {
-    const li = document.createElement('li');
-    li.className = 'source';
-    li.id = `source-${i + 1}`;
-    const host = hostOf(source.url);
-    const href = safeHref(source.url);
-
-    // The result's header: a site circle, the site name, a breadcrumb URL.
-    const site = document.createElement('div');
-    site.className = 'source__site';
-    const fav = document.createElement('span');
-    fav.className = 'source__fav';
-    fav.textContent = initialOf(host);
-    fav.style.background = colourOf(host);
-    fav.setAttribute('aria-hidden', 'true');
-    const names = document.createElement('div');
-    names.className = 'source__names';
-    const siteName = document.createElement('span');
-    siteName.className = 'source__host';
-    siteName.textContent = host;
-    const crumb = document.createElement('cite');
-    crumb.className = 'source__crumb';
-    crumb.textContent = crumbOf(source.url);
-    names.append(siteName, crumb);
-    // The citation number rides on the circle, so [n] in the answer and this
-    // result are visibly the same thing.
-    const num = document.createElement('span');
-    num.className = 'source__num';
-    num.textContent = String(i + 1);
-    num.title = `Citation ${i + 1}`;
-    const mark = document.createElement('span');
-    mark.className = 'source__mark';
-    mark.append(fav, num);
-    site.append(mark, names);
-
-    const title = document.createElement(href ? 'a' : 'span');
-    title.className = 'source__title';
-    title.textContent = (source.title || '').trim() || host;
-    if (href) {
-      title.href = href;
-      title.target = '_blank';
-      title.rel = 'noopener noreferrer';
-    }
-    const heading = document.createElement('h3');
-    heading.className = 'source__heading';
-    heading.appendChild(title);
-
-    li.append(site, heading);
-    const support = supportLabel(source.supports);
-    if (support) {
-      const meta = document.createElement('p');
-      meta.className = `source__support source__support--${support[0]}`;
-      meta.textContent = `${support[1]} · ${Math.round(Number(source.supports) * 100)}%`;
-      meta.title = 'How strongly this page supports the answer';
-      li.appendChild(meta);
-    }
-    el.sourcesList.appendChild(li);
+    el.sourcesList.appendChild(sourceItem(source, `${prefix}${i + 1}`, i + 1));
   });
 
   for (const url of quarantined) {
@@ -882,6 +1051,70 @@ function renderSources(sources, quarantined) {
   el.sourcesToggle.hidden = count === 0;
   el.sourcesToggle.dataset.count = String(sources.length || quarantined.length);
   setSourcesOpen(false);
+}
+
+/** One source as a list item with id `id`, numbered `n` like its citations. */
+function sourceItem(source, id, n) {
+  const li = document.createElement('li');
+  li.className = 'source';
+  li.id = id;
+  // An earlier list is a same-origin download, labelled as such.
+  const list = isEarlierList(source.url);
+  const host = list ? 'Earlier list' : hostOf(source.url);
+  const href = list ? source.url : safeHref(source.url);
+
+  // The result's header: a site circle, the site name, a breadcrumb URL.
+  const site = document.createElement('div');
+  site.className = 'source__site';
+  const fav = document.createElement('span');
+  fav.className = 'source__fav';
+  fav.textContent = initialOf(host);
+  fav.style.background = colourOf(host);
+  fav.setAttribute('aria-hidden', 'true');
+  const names = document.createElement('div');
+  names.className = 'source__names';
+  const siteName = document.createElement('span');
+  siteName.className = 'source__host';
+  siteName.textContent = host;
+  const crumb = document.createElement('cite');
+  crumb.className = 'source__crumb';
+  crumb.textContent = list ? 'This conversation' : crumbOf(source.url);
+  names.append(siteName, crumb);
+  // The citation number rides on the circle, so [n] in the answer and this
+  // result are visibly the same thing.
+  const num = document.createElement('span');
+  num.className = 'source__num';
+  num.textContent = String(n);
+  num.title = `Citation ${n}`;
+  const mark = document.createElement('span');
+  mark.className = 'source__mark';
+  mark.append(fav, num);
+  site.append(mark, names);
+
+  const title = document.createElement(href ? 'a' : 'span');
+  title.className = 'source__title';
+  title.textContent = (source.title || '').trim() || host;
+  if (href) {
+    title.href = href;
+    if (!list) {
+      title.target = '_blank';
+      title.rel = 'noopener noreferrer';
+    }
+  }
+  const heading = document.createElement('h3');
+  heading.className = 'source__heading';
+  heading.appendChild(title);
+
+  li.append(site, heading);
+  const support = supportLabel(source.supports);
+  if (support) {
+    const meta = document.createElement('p');
+    meta.className = `source__support source__support--${support[0]}`;
+    meta.textContent = `${support[1]} · ${Math.round(Number(source.supports) * 100)}%`;
+    meta.title = 'How strongly this page supports the answer';
+    li.appendChild(meta);
+  }
+  return li;
 }
 
 function setSourcesOpen(open) {
@@ -1258,6 +1491,8 @@ function legacyCopy(text) {
 
 function hideResult() {
   el.result.hidden = true;
+  el.followupForm.hidden = true;
+  el.turnStandalone.hidden = true;
   el.prose.replaceChildren();
   el.notes.hidden = true;
   el.sources.hidden = true;
@@ -1288,6 +1523,7 @@ function updateLayout() {
 
 function resetToIdle() {
   hideResult();
+  resetThread();
   clearError();
   el.activity.hidden = true;
   el.activityList.replaceChildren();
@@ -1316,6 +1552,7 @@ function setRunning(running) {
   el.searchBtn.disabled = running;
   el.stop.hidden = !running;
   el.query.readOnly = running;
+  el.followupInput.disabled = running;
   el.reset.disabled = running;
   for (const control of el.form.querySelectorAll('.chip__control, .field__input, .switch input')) {
     control.disabled = running;

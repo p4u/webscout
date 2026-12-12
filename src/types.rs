@@ -945,6 +945,11 @@ pub struct Stats {
     pub records_found: usize,
     #[serde(default)]
     pub records_complete: usize,
+
+    /// Follow-up: passages carried from the earlier turns that survived
+    /// re-screening against this run's question and seeded its evidence.
+    #[serde(default)]
+    pub carried_passages: usize,
 }
 
 /// Accumulated time and call count for one stage.
@@ -988,6 +993,26 @@ pub struct ScoutReport {
     pub notes: Vec<String>,
 
     pub stats: Stats,
+
+    /// Set when the run was asked as a follow-up to an earlier one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<FollowUp>,
+
+    /// The run's `Scout.today` (YYYY-MM-DD): how old a carried copy of its
+    /// evidence is when a later follow-up reuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_date: Option<String>,
+}
+
+/// How a follow-up run relates to the run it continues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowUp {
+    /// The parent run's id.
+    pub of: String,
+    /// The follow-up as the user typed it (also `ScoutReport::query`).
+    pub question: String,
+    /// The rewritten, self-contained question the run answered (`mission.query`).
+    pub standalone: String,
 }
 
 #[cfg(test)]
@@ -1279,5 +1304,58 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(Mission::pick_entity_field(&fields), "ayuntamiento");
+    }
+
+    #[test]
+    fn a_report_loads_with_and_without_the_follow_up_fields() {
+        let report = ScoutReport {
+            query: "and since when?".into(),
+            mission: Mission::default(),
+            outcome: Outcome::Complete,
+            records: vec![],
+            answer: Some("Since 2020.".into()),
+            evidence: vec![],
+            sources: vec![],
+            quarantined_sources: vec![],
+            notes: vec![],
+            stats: Stats {
+                carried_passages: 3,
+                ..Default::default()
+            },
+            follow_up: Some(FollowUp {
+                of: "abc-1".into(),
+                question: "and since when?".into(),
+                standalone: "Since when is X the director general of ANFAC?".into(),
+            }),
+            run_date: Some("2026-12-12".into()),
+        };
+        let json = serde_json::to_value(&report).unwrap();
+        let back: ScoutReport = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.follow_up, report.follow_up);
+        assert_eq!(back.run_date.as_deref(), Some("2026-12-12"));
+        assert_eq!(back.stats.carried_passages, 3);
+
+        // A report written before the fields existed loads with defaults.
+        let mut old = json;
+        old.as_object_mut().unwrap().remove("follow_up");
+        old.as_object_mut().unwrap().remove("run_date");
+        old["stats"]
+            .as_object_mut()
+            .unwrap()
+            .remove("carried_passages");
+        let back: ScoutReport = serde_json::from_value(old).unwrap();
+        assert!(back.follow_up.is_none());
+        assert!(back.run_date.is_none());
+        assert_eq!(back.stats.carried_passages, 0);
+
+        // A run that is not a follow-up writes neither key.
+        let plain = ScoutReport {
+            follow_up: None,
+            run_date: None,
+            ..report
+        };
+        let v = serde_json::to_value(&plain).unwrap();
+        assert!(v.get("follow_up").is_none(), "{v}");
+        assert!(v.get("run_date").is_none(), "{v}");
     }
 }

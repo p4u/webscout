@@ -42,6 +42,7 @@ use crate::llm::{Llm, LlmUsage, ThinkingControl};
 use crate::output::{self, Format};
 use crate::scout::Scout;
 use crate::search_cache::SearchCache;
+use crate::thread::{MAX_THREAD_TURNS, ParentRefusal, ThreadContext};
 use crate::types::ScoutReport;
 use crate::typesafe::Jev;
 
@@ -189,9 +190,8 @@ static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Format a run id from a timestamp and a sequence number.
 ///
-/// Hex of the nanosecond clock plus a counter. A UUID crate would add a dependency
-/// to produce a string that is no more unique for this purpose: ids are process
-/// local, live for at most twenty runs, and never leave this server.
+/// Hex of the nanosecond clock plus a counter. Ids are durable handles: reports
+/// are kept on disk under them, and follow-ups and `?run=` links name them.
 fn format_run_id(nanos: u128, seq: u64) -> String {
     format!("{nanos:x}-{seq:x}")
 }
@@ -1093,13 +1093,16 @@ fn safe_run_id(id: &str) -> Option<&str> {
 
 /// Write one report's JSON to `dir`, then prune the oldest files beyond
 /// `MAX_PERSISTED_REPORTS`. Failures only warn: a lost copy must not fail
-/// the run that produced it.
+/// the run that produced it. Written via a temporary file and a rename, so a
+/// thread walk never reads half a report.
 fn persist_report(dir: &std::path::Path, id: &str, json: &str) {
     let Some(id) = safe_run_id(id) else {
         return;
     };
+    let tmp = dir.join(format!("{id}.json.tmp"));
     if let Err(e) = std::fs::create_dir_all(dir)
-        .and_then(|_| std::fs::write(dir.join(format!("{id}.json")), json))
+        .and_then(|_| std::fs::write(&tmp, json))
+        .and_then(|_| std::fs::rename(&tmp, dir.join(format!("{id}.json"))))
     {
         tracing::warn!(error = %e, dir = %dir.display(), "could not keep the report on disk");
         return;
@@ -1272,6 +1275,39 @@ impl AppState {
         }
     }
 
+    /// A finished run's report, from memory or else from disk, without
+    /// rendering anything: what a thread walk reads, one hop at a time.
+    pub(crate) fn load_report(&self, id: &str) -> Option<ScoutReport> {
+        let id = safe_run_id(id)?;
+        let stored = self
+            .runs
+            .lock()
+            .ok()
+            .and_then(|s| s.get(id))
+            .and_then(|r| r.formats.get("json").cloned());
+        let text = match stored {
+            Some(json) => json,
+            None => {
+                let dir = self.reports_dir.as_ref()?;
+                std::fs::read_to_string(dir.join(format!("{id}.json"))).ok()?
+            }
+        };
+        serde_json::from_str(&text).ok()
+    }
+
+    /// What a follow-up of run `id` carries, or why it cannot be one. Reads
+    /// stored reports, so call it off the async workers.
+    pub(crate) fn follow_up_context(&self, id: &str) -> Result<ThreadContext, ParentRefusal> {
+        if safe_run_id(id).is_none() {
+            return Err(ParentRefusal::Malformed);
+        }
+        if let Some(r) = self.mcp.parent_refusal(id) {
+            return Err(r);
+        }
+        let walk = crate::thread::parent_walk(id, |i| self.load_report(i))?;
+        Ok(ThreadContext::from_walk(&walk))
+    }
+
     /// A finished run from the reports directory, re-rendered in every
     /// format: the fallback when the in-memory store no longer has it.
     pub(crate) fn load_run(&self, id: &str) -> Option<CompletedRun> {
@@ -1415,12 +1451,22 @@ impl AppState {
             // every request on the search-driven path exactly as before.
             seed_urls: Vec::new(),
             seen_lines: Default::default(),
+            thread: None,
         }
         .with_progress(tx))
     }
 }
 
 // -------------------------------------------------------------- responses --
+
+/// The HTTP status for a refused `follow_up_of`.
+fn refusal_status(r: ParentRefusal) -> StatusCode {
+    match r {
+        ParentRefusal::Malformed | ParentRefusal::TooDeep => StatusCode::BAD_REQUEST,
+        ParentRefusal::Missing => StatusCode::NOT_FOUND,
+        ParentRefusal::Running | ParentRefusal::DidNotFinish => StatusCode::CONFLICT,
+    }
+}
 
 fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     let message = message.into();
@@ -1480,9 +1526,16 @@ fn stats_line(report: &ScoutReport) -> String {
     }))
 }
 
-fn result_line(report: &ScoutReport, format: Format, content: &str) -> String {
-    ndjson_line(&json!({
+fn result_line(report: &ScoutReport, format: Format, content: &str, run_id: &str) -> String {
+    ndjson_line(&result_json(report, format, content, run_id))
+}
+
+/// The `result` event's object; each turn of `/api/runs/{id}/thread` is this
+/// without `content`.
+fn result_json(report: &ScoutReport, format: Format, content: &str, run_id: &str) -> Value {
+    let mut v = json!({
         "type": "result",
+        "run_id": run_id,
         "outcome": report.outcome.as_str(),
         "format": format_name(format),
         "content": content,
@@ -1502,7 +1555,11 @@ fn result_line(report: &ScoutReport, format: Format, content: &str) -> String {
         "notes": report.notes,
         "stats": report.stats,
         "mission": report.mission,
-    }))
+    });
+    if let Some(f) = &report.follow_up {
+        v["follow_up"] = json!(f);
+    }
+    v
 }
 
 /// The catalogue's name for a format. `Terminal` is never offered over HTTP, so it
@@ -1540,6 +1597,9 @@ struct SearchRequest {
     query: String,
     #[serde(default)]
     options: Map<String, Value>,
+    /// The run this one follows up.
+    #[serde(default)]
+    follow_up_of: Option<String>,
 }
 
 /// What the NDJSON stream is walking through, one line at a time.
@@ -1613,9 +1673,23 @@ async fn search(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
 
+    // A follow-up is refused before anything streams or is spent.
+    let follow_up_of = req.follow_up_of.map(|id| id.trim().to_string());
+    let thread = match &follow_up_of {
+        None => None,
+        Some(id) => {
+            let (st, id2) = (state.clone(), id.clone());
+            match tokio::task::spawn_blocking(move || st.follow_up_context(&id2)).await {
+                Ok(Ok(ctx)) => Some(ctx),
+                Ok(Err(r)) => return json_error(refusal_status(r), r.message(id)),
+                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
+    };
+
     let (tx, rx) = tokio::sync::mpsc::channel(PROGRESS_BUFFER);
     let scout = match state.build_scout(&opts, tx) {
-        Ok(s) => Arc::new(s),
+        Ok(s) => Arc::new(s.with_thread(thread)),
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
 
@@ -1629,13 +1703,19 @@ async fn search(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
             as Pin<Box<dyn std::future::Future<Output = Result<ScoutReport>> + Send>>
     };
 
-    let mut pending = VecDeque::new();
-    pending.push_back(ndjson_line(&json!({
+    let mut accepted = json!({
         "type": "accepted",
         "run_id": run_id,
         "query": query,
         "started_at": now_rfc3339(),
-    })));
+    });
+    // Echoed only when honoured: a UI that sees no echo knows the server
+    // ignored the field and stops before a bare follow-up is searched.
+    if let Some(id) = &follow_up_of {
+        accepted["follow_up_of"] = json!(id);
+    }
+    let mut pending = VecDeque::new();
+    pending.push_back(ndjson_line(&accepted));
 
     // `Burst` would fire every missed tick back to back after a slow consumer
     // catches up, which for a usage panel is a flood of identical lines. Skipping
@@ -1711,17 +1791,18 @@ async fn search(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
                         (report.stats.elapsed_secs * 1000.0).round() as u64,
                     ));
                     st.pending
-                        .push_back(result_line(&report, st.format, &content));
-                    // Sync lock, sync body: never held across an await.
-                    if let Ok(mut store) = st.store.runs.lock() {
-                        store.insert(CompletedRun {
-                            id: st.run_id.clone(),
-                            formats,
-                        });
-                    }
-                    tracing::info!(run_id = %st.run_id, outcome = report.outcome.as_str(), "api run finished");
+                        .push_back(result_line(&report, st.format, &content, &st.run_id));
+                    // Logged before the await below: `settle` has disarmed the
+                    // Drop guard, so a disconnect during it would lose the record.
                     let rec = std::mem::take(&mut st.record).finished(&report);
                     st.store.stats.append(rec);
+                    // Kept like an MCP run, so a follow-up or a `?run=` link
+                    // still finds it after a restart. File I/O, so off the
+                    // stream's poll path; done before the result line is sent.
+                    let store = st.store.clone();
+                    let id = st.run_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || store.store_run(id, formats)).await;
+                    tracing::info!(run_id = %st.run_id, outcome = report.outcome.as_str(), "api run finished");
                 }
                 Err(e) => {
                     tracing::warn!(run_id = %st.run_id, error = %e, "api run failed");
@@ -1747,6 +1828,48 @@ async fn search(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
         .header("x-accel-buffering", "no")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// `GET /api/runs/{run_id}/thread`: the conversation ending at a run, oldest
+/// turn first, for restoring it from a `?run=` link. `complete` is false when
+/// an ancestor was pruned.
+async fn thread_handler(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+) -> Response {
+    if safe_run_id(&run_id).is_none() {
+        return json_error(StatusCode::BAD_REQUEST, "not a valid run id");
+    }
+    let st = state.clone();
+    let id = run_id.clone();
+    let walk = match tokio::task::spawn_blocking(move || {
+        crate::thread::walk(&id, MAX_THREAD_TURNS, |i| st.load_report(i))
+    })
+    .await
+    {
+        Ok(w) => w,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let Some(walk) = walk else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("no completed run with id \"{run_id}\""),
+        );
+    };
+    let turns: Vec<Value> = walk
+        .runs
+        .iter()
+        .rev()
+        .map(|(id, report)| {
+            let mut v = result_json(report, Format::Markdown, "", id);
+            if let Some(o) = v.as_object_mut() {
+                o.remove("content");
+                o.insert("query".into(), json!(report.query));
+            }
+            v
+        })
+        .collect();
+    Json(json!({"turns": turns, "complete": walk.complete})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2052,6 +2175,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/options", get(options_handler))
         .route("/api/search", post(search))
         .route("/api/runs/{run_id}/download", get(download))
+        .route("/api/runs/{run_id}/thread", get(thread_handler))
         .route("/api/mcp", get(crate::mcp::info))
         .route("/api/session", get(session))
         .route("/api/login", post(login))
@@ -2971,7 +3095,12 @@ mod tests {
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["error"], "login_required");
         assert_eq!(v["message"], "Log in first.");
-        for path in ["/api/stats", "/api/mcp", "/api/runs/x/download"] {
+        for path in [
+            "/api/stats",
+            "/api/mcp",
+            "/api/runs/x/download",
+            "/api/runs/x/thread",
+        ] {
             let (status, _) = call(st.clone(), get(path)).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
         }
@@ -3386,6 +3515,165 @@ mod tests {
         );
     }
 
+    /// A minimal finished report, for the run-store tests.
+    fn report(query: &str) -> ScoutReport {
+        ScoutReport {
+            query: query.into(),
+            mission: Default::default(),
+            outcome: crate::types::Outcome::Complete,
+            records: vec![],
+            answer: Some(format!("the answer to {query}")),
+            evidence: vec![],
+            sources: vec![],
+            quarantined_sources: vec![],
+            notes: vec![],
+            stats: Default::default(),
+            follow_up: None,
+            run_date: Some("2026-12-12".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn load_report_reads_the_memory_store_then_the_disk() {
+        let dir = std::env::temp_dir().join(format!("ws-load-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let unwrap = |a: Arc<AppState>| Arc::try_unwrap(a).ok().expect("sole owner");
+        let state = unwrap(test_state()).with_data_dir(Some(dir.clone()));
+        state.store_run("abc123-1".into(), render_all(&report("q1")));
+        assert_eq!(state.load_report("abc123-1").unwrap().query, "q1");
+        // The write goes through a temporary file that is renamed away.
+        assert!(dir.join("reports/abc123-1.json").exists());
+        assert!(!dir.join("reports/abc123-1.json.tmp").exists());
+
+        // A fresh process reads the file; a bad or unknown id reads nothing.
+        let fresh = unwrap(test_state()).with_data_dir(Some(dir.clone()));
+        assert_eq!(fresh.load_report("abc123-1").unwrap().query, "q1");
+        assert!(fresh.load_report("../reports/abc123-1").is_none());
+        assert!(fresh.load_report("nope-0").is_none());
+
+        // Without a data directory the memory store alone serves it.
+        let mem = test_state();
+        mem.store_run("abc123-2".into(), render_all(&report("q2")));
+        assert_eq!(mem.load_report("abc123-2").unwrap().query, "q2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `report(query)` asked as a follow-up of `parent`.
+    fn follow_up(query: &str, parent: &str) -> ScoutReport {
+        let mut r = report(query);
+        r.follow_up = Some(crate::types::FollowUp {
+            of: parent.into(),
+            question: query.into(),
+            standalone: format!("standalone {query}"),
+        });
+        r
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_of_a_bad_unknown_or_too_deep_run_is_refused_before_streaming() {
+        let st = test_state();
+        let ask = |parent: &str| {
+            post_json(
+                "/api/search",
+                &json!({"query": "and since when?", "follow_up_of": parent}).to_string(),
+            )
+        };
+        let (status, body) = call(st.clone(), ask("../etc/passwd")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("not a valid run id"), "{body}");
+
+        let (status, body) = call(st.clone(), ask("gone-1")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(
+            body.contains("previous run gone-1 is no longer available"),
+            "{body}"
+        );
+
+        // Twenty runs deep: a twenty-first is refused.
+        st.store_run("r0".into(), render_all(&report("q0")));
+        for i in 1..crate::thread::MAX_THREAD_TURNS {
+            let r = follow_up(&format!("q{i}"), &format!("r{}", i - 1));
+            st.store_run(format!("r{i}"), render_all(&r));
+        }
+        let (status, body) = call(st.clone(), ask("r19")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("start a new search"), "{body}");
+
+        // A valid parent passes validation; this test state then cannot build
+        // a scout (no obscura), which is the next check in line.
+        let (status, body) = call(st.clone(), ask("r3")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("obscura"), "{body}");
+    }
+
+    #[test]
+    fn an_unfinished_parent_is_a_conflict() {
+        use crate::thread::ParentRefusal as R;
+        assert_eq!(refusal_status(R::Running), StatusCode::CONFLICT);
+        assert_eq!(refusal_status(R::DidNotFinish), StatusCode::CONFLICT);
+        assert_eq!(refusal_status(R::Missing), StatusCode::NOT_FOUND);
+        assert_eq!(refusal_status(R::Malformed), StatusCode::BAD_REQUEST);
+        assert_eq!(refusal_status(R::TooDeep), StatusCode::BAD_REQUEST);
+        assert!(R::Running.message("x").contains("still running"));
+        assert!(R::DidNotFinish.message("x").contains("did not finish"));
+    }
+
+    #[tokio::test]
+    async fn the_thread_endpoint_returns_turns_oldest_first() {
+        let st = test_state();
+        st.store_run("t1".into(), render_all(&report("who is the DG?")));
+        st.store_run("t2".into(), render_all(&follow_up("since when?", "t1")));
+        st.store_run("t3".into(), render_all(&follow_up("and before?", "t2")));
+        let (status, body) = call(st.clone(), get("/api/runs/t3/thread")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["complete"], true);
+        let turns = v["turns"].as_array().unwrap();
+        let ids: Vec<&str> = turns
+            .iter()
+            .map(|t| t["run_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["t1", "t2", "t3"]);
+        assert_eq!(turns[0]["query"], "who is the DG?");
+        assert!(turns[0].get("follow_up").is_none());
+        assert_eq!(
+            turns[2]["follow_up"]["standalone"],
+            "standalone and before?"
+        );
+        assert_eq!(turns[2]["format"], "markdown");
+        assert_eq!(turns[2]["body"], "the answer to and before?");
+        assert!(turns[2].get("content").is_none());
+
+        // A pruned root: what survives, marked incomplete.
+        st.store_run("p2".into(), render_all(&follow_up("orphan", "pruned-0")));
+        let (status, body) = call(st.clone(), get("/api/runs/p2/thread")).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["complete"], false);
+        assert_eq!(v["turns"].as_array().unwrap().len(), 1);
+
+        let (status, _) = call(st.clone(), get("/api/runs/nope-0/thread")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(st, get("/api/runs/a.b/thread")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn the_result_event_carries_the_run_id_and_the_follow_up() {
+        let line = result_line(
+            &follow_up("since when?", "t1"),
+            Format::Markdown,
+            "doc",
+            "t2",
+        );
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["run_id"], "t2");
+        assert_eq!(v["follow_up"]["of"], "t1");
+        let line = result_line(&report("q"), Format::Markdown, "doc", "t1");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert!(v.get("follow_up").is_none());
+    }
+
     #[tokio::test]
     async fn a_persisted_report_survives_the_in_memory_store() {
         let dir = std::env::temp_dir().join(format!("ws-reports-{}", std::process::id()));
@@ -3403,6 +3691,8 @@ mod tests {
             quarantined_sources: vec![],
             notes: vec![],
             stats: Default::default(),
+            follow_up: None,
+            run_date: None,
         };
         state.store_run("abc123-0".into(), render_all(&report));
         assert!(dir.join("reports/abc123-0.json").exists());
