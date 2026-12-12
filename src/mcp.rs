@@ -93,7 +93,11 @@ request_id: call `get_search_result` with it, and keep calling while the status 
 without sleeping. Questions usually take 15 seconds to 2 minutes; lists can take many minutes. Never start the same search twice. Use detail=\"full\" on \
 get_search_result for sources, notes, cost and run statistics. An outcome of \"empty\" means \
 nothing could be verified, not that the thing does not exist. `start_search` returns at once \
-without waiting, for long searches you want to run in the background while doing other work.";
+without waiting, for long searches you want to run in the background while doing other work. \
+To ask a follow-up about a finished result (\"and since when?\", \"which of these are in \
+Madrid?\"), call `search` with the new question and `follow_up_of` set to that result's \
+request_id: the question is read in the context of the earlier ones and their sources are \
+reused, so it is often answered without a new web search.";
 
 // ------------------------------------------------------------------- state --
 
@@ -552,6 +556,13 @@ pub fn tool_definitions() -> Vec<Value> {
             "description": "What to find, in plain language. A question (\"Who is the CEO of GitLab?\") gets a direct, cited answer; a list request (\"Find 15 open-source CRM projects with a release in the last 12 months, with their website\") gets a table. For lists, say how many items and which details you want.",
         }),
     );
+    start_props.insert(
+        "follow_up_of".into(),
+        json!({
+            "type": "string",
+            "description": "The request_id of an earlier finished search to continue. The query is then read as a follow-up to that conversation, and its sources are reused.",
+        }),
+    );
     for spec in common_options() {
         start_props.insert(spec.name.into(), option_schema(&spec));
     }
@@ -584,7 +595,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "search",
             "title": "Search the web (verified)",
-            "description": "Search the web and get a verified answer: webscout reads the pages it finds and returns only what it could check against them — a cited answer for a question, or a table for a list request. Use this for any web lookup. It waits about 10 s; a quick question may be answered in this call. Otherwise the response has status \"running\" and a request_id: call get_search_result with it, and call again straight away while the status is still \"running\" (each call waits about 10 s). Questions usually take 15 s to 2 min; lists can take many minutes. Do not start the same search again.",
+            "description": "Search the web and get a verified answer: webscout reads the pages it finds and returns only what it could check against them — a cited answer for a question, or a table for a list request. Use this for any web lookup. It waits about 10 s; a quick question may be answered in this call. Otherwise the response has status \"running\" and a request_id: call get_search_result with it, and call again straight away while the status is still \"running\" (each call waits about 10 s). Questions usually take 15 s to 2 min; lists can take many minutes. Do not start the same search again. To ask a follow-up about a finished result, pass its request_id as follow_up_of.",
             "inputSchema": {
                 "type": "object",
                 "properties": search_props,
@@ -602,7 +613,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "start_search",
             "title": "Start a web search",
-            "description": "Like search, but returns a request_id immediately without waiting. Use it to run a long search (a big list) in the background while doing other work; read it later with get_search_result, which waits for the result. For an ordinary lookup, use search instead.",
+            "description": "Like search, but returns a request_id immediately without waiting. Use it to run a long search (a big list) in the background while doing other work; read it later with get_search_result, which waits for the result. For an ordinary lookup, use search instead. follow_up_of continues an earlier finished search, as in search.",
             "inputSchema": {
                 "type": "object",
                 "properties": start_props,
@@ -814,7 +825,7 @@ fn launch(app: &Arc<AppState>, args: &Map<String, Value>) -> Result<Arc<Job>, Va
         }
     };
     for (k, v) in args {
-        if k == "query" || k == "options" || v.is_null() {
+        if k == "query" || k == "options" || k == "follow_up_of" || v.is_null() {
             continue;
         }
         options.insert(k.clone(), v.clone());
@@ -834,6 +845,24 @@ fn launch(app: &Arc<AppState>, args: &Map<String, Value>) -> Result<Arc<Job>, Va
         }
     };
 
+    // Refused before anything runs: only a finished search can be continued.
+    // Reads at most twenty small reports inline, since `launch` is synchronous.
+    let thread = match args.get("follow_up_of") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => {
+            let id = id.trim();
+            match app.follow_up_context(id) {
+                Ok(ctx) => Some(ctx),
+                Err(r) => return Err(tool_error(r.message(id))),
+            }
+        }
+        Some(_) => {
+            return Err(tool_error(
+                "follow_up_of must be the request_id string of an earlier search.",
+            ));
+        }
+    };
+
     let running = app.mcp.running();
     if running >= app.mcp.max_running {
         return Err(tool_error(format!(
@@ -843,7 +872,7 @@ fn launch(app: &Arc<AppState>, args: &Map<String, Value>) -> Result<Arc<Job>, Va
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(crate::api::PROGRESS_BUFFER);
     let scout = match app.build_scout(&opts, tx) {
-        Ok(s) => Arc::new(s),
+        Ok(s) => Arc::new(s.with_thread(thread)),
         Err(e) => return Err(tool_error(format!("could not start the search: {e}"))),
     };
 
@@ -1094,7 +1123,9 @@ fn status_json(job: &Job) -> Value {
                 v["outcome"] = json!(r.outcome.as_str());
                 v["summary"] = json!(crate::output::gloss(r));
             }
-            v["next"] = json!("Finished. Call get_search_result to read it.");
+            v["next"] = json!(
+                "Finished. Call get_search_result to read it. To ask a follow-up, call search with follow_up_of set to this request_id."
+            );
         }
         Status::Failed => v["error"] = json!(s.error),
         Status::Cancelled => {}
@@ -1309,6 +1340,13 @@ fn full_json(job: &Job, shown: &Shown) -> Value {
     if let Some(answer) = &report.answer {
         v["answer"] = json!(answer);
     }
+    if let Some(f) = &report.follow_up {
+        v["follow_up"] = json!(f);
+    }
+    v["next"] = json!(format!(
+        "To ask a follow-up about this result, call search with follow_up_of: \"{}\".",
+        job.id
+    ));
     if !report.records.is_empty() || report.mission.kind == crate::types::MissionKind::Harvest {
         v["records"] = json!(report.records);
         v["records_total"] = json!(shown.total);
@@ -1442,6 +1480,87 @@ mod tests {
         assert_eq!(refusal_for(Status::Cancelled), Some(R::DidNotFinish));
         assert_eq!(refusal_for(Status::Finished), None);
         assert_eq!(McpState::new(None, 4).parent_refusal("nope"), None);
+    }
+
+    #[test]
+    fn search_and_start_search_take_a_follow_up_of_argument() {
+        let tools = tool_definitions();
+        for t in &tools[..2] {
+            let p = &t["inputSchema"]["properties"]["follow_up_of"];
+            assert_eq!(p["type"], "string", "{}", t["name"]);
+            assert!(t["description"].as_str().unwrap().contains("follow_up_of"));
+        }
+        assert!(INSTRUCTIONS.contains("follow_up_of"));
+    }
+
+    /// An app state whose credentials go nowhere and which has no obscura,
+    /// so `build_scout` fails: every case here stops before a run.
+    fn app() -> Arc<AppState> {
+        Arc::new(AppState::new(
+            crate::config::Credentials {
+                typesafe_key: "test-key".into(),
+                typesafe_endpoint: "https://api.example/v1/systemone".into(),
+                judge_model: "jev-latest".into(),
+                llm_key: "test-key".into(),
+                llm_endpoint: "https://api.example/v1/chat/completions".into(),
+                llm_model: "test-model".into(),
+                planner_model: "test-model".into(),
+                extract_model: "test-model".into(),
+                planner_endpoint: "https://api.example/v1/chat/completions".into(),
+                planner_key: "test-key".into(),
+                parallel_key: None,
+                parallel_mode: "fast".into(),
+                llm_zdr: true,
+            },
+            None,
+            crate::config::SearchEngines::Auto,
+            crate::llm::ThinkingControl::Off,
+            crate::llm::ThinkingControl::Off,
+            4,
+        ))
+    }
+
+    fn launch_error(app: &Arc<AppState>, args: Value) -> String {
+        let args = args.as_object().unwrap().clone();
+        match launch(app, &args) {
+            Ok(_) => panic!("expected a refusal"),
+            Err(e) => e["content"][0]["text"].as_str().unwrap().to_string(),
+        }
+    }
+
+    #[test]
+    fn follow_up_of_is_validated_not_folded_into_options() {
+        let app = app();
+        let e = launch_error(
+            &app,
+            json!({"query": "and since when?", "follow_up_of": "gone-1"}),
+        );
+        assert!(
+            e.contains("previous run gone-1 is no longer available"),
+            "{e}"
+        );
+        assert!(!e.contains("unknown option"), "{e}");
+        let e = launch_error(&app, json!({"query": "q", "follow_up_of": 7}));
+        assert!(e.contains("follow_up_of must be"), "{e}");
+        // A stored parent passes validation; the next step, building the
+        // scout, is what fails in a test state.
+        let r = crate::types::ScoutReport {
+            query: "who is the DG?".into(),
+            mission: Default::default(),
+            outcome: crate::types::Outcome::Complete,
+            records: vec![],
+            answer: Some("X.".into()),
+            evidence: vec![],
+            sources: vec![],
+            quarantined_sources: vec![],
+            notes: vec![],
+            stats: Default::default(),
+            follow_up: None,
+            run_date: None,
+        };
+        app.store_run("p1".into(), render_all(&r));
+        let e = launch_error(&app, json!({"query": "since when?", "follow_up_of": "p1"}));
+        assert!(e.contains("could not start the search"), "{e}");
     }
 
     #[test]
