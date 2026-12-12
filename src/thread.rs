@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use crate::scout::{UNSUPPORTED_MARKER, is_complete, record_status, split_claims};
+use crate::scout::{UNSUPPORTED_MARKER, list_order, rank_records, record_status, split_claims};
 use crate::types::{Mission, Passage, Record, ScoutReport};
 
 /// Most runs in one thread; a follow-up that would make it longer is refused.
@@ -361,9 +361,8 @@ pub fn rows_of(p: &Passage) -> Option<(usize, usize)> {
 pub fn list_passages(run_id: &str, r: &ScoutReport) -> Vec<Passage> {
     let mission = &r.mission;
     let entity = entity_field(mission);
-    let mut records: Vec<&Record> = r.records.iter().collect();
-    // Stable: the run's own order within each group.
-    records.sort_by_key(|x| !is_complete(x, mission));
+    let mut records: Vec<Record> = r.records.clone();
+    rank_records(&mut records, mission, list_order(mission));
     records.truncate(MAX_LIST_RECORDS);
     let total = list_total(r);
     let lines: Vec<String> = records

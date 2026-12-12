@@ -5712,8 +5712,8 @@ fn is_value_field(mission: &Mission, field: &str) -> bool {
 
 /// How a finished list is ordered after its complete rows come first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RecordOrder {
-    /// Best grounded first.
+pub(crate) enum RecordOrder {
+    /// The shared keys of `rank_records`, then grounding.
     Default,
     /// A paper list: most on topic, then most cited, then newest.
     Papers,
@@ -5726,9 +5726,63 @@ fn relevance_band(r: &Record) -> i64 {
     i64::from(r.relevance.unwrap_or(0.0) >= PAPER_TOPIC_FLOOR)
 }
 
-/// The order of a finished list: complete rows first, then `order`'s tiebreak.
-fn rank_records(records: &mut [Record], mission: &Mission, order: RecordOrder) {
-    records.sort_by(|a, b| record_order(a, b, mission, order));
+/// The order a mission's list uses.
+pub(crate) fn list_order(mission: &Mission) -> RecordOrder {
+    if mission.paper_list {
+        RecordOrder::Papers
+    } else {
+        RecordOrder::Default
+    }
+}
+
+/// Requested value fields a row has filled.
+fn filled_value_fields(r: &Record, mission: &Mission) -> usize {
+    mission
+        .fields
+        .iter()
+        .filter(|f| is_value_field(mission, f) && !r.get(f).trim().is_empty())
+        .count()
+}
+
+/// The one order of a list (report, MCP, follow-ups). A paper list keeps
+/// `record_order`; any other: complete; nothing contradicted; most constraints
+/// met; most fields filled; grounding; name (ties fell to key order, so
+/// name-only rows came first: CRM -11).
+pub(crate) fn rank_records(records: &mut [Record], mission: &Mission, order: RecordOrder) {
+    use std::cmp::Ordering;
+    if order == RecordOrder::Papers {
+        records.sort_by(|a, b| record_order(a, b, mission, order));
+        return;
+    }
+    let entity = if mission.entity_field.is_empty() {
+        mission.fields.first().cloned().unwrap_or_default()
+    } else {
+        mission.entity_field.clone()
+    };
+    let clean = |r: &Record| {
+        !r.constraint_status
+            .iter()
+            .any(|v| *v == ConstraintVerdict::Contradicts)
+    };
+    let supported = |r: &Record| {
+        r.constraint_status
+            .iter()
+            .filter(|v| v.is_satisfied())
+            .count()
+    };
+    records.sort_by(|a, b| {
+        is_complete(b, mission)
+            .cmp(&is_complete(a, mission))
+            .then_with(|| clean(b).cmp(&clean(a)))
+            .then_with(|| supported(b).cmp(&supported(a)))
+            .then_with(|| filled_value_fields(b, mission).cmp(&filled_value_fields(a, mission)))
+            .then_with(|| {
+                b.grounding
+                    .partial_cmp(&a.grounding)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| a.get(&entity).cmp(b.get(&entity)))
+    });
 }
 
 /// `rank_records`' comparison of two rows.
@@ -9747,7 +9801,7 @@ impl Scout {
             .iter()
             .filter(|r| is_complete(r, &m_for_sort))
             .count();
-        rank_records(&mut records, &m_for_sort, RecordOrder::Default);
+        rank_records(&mut records, &m_for_sort, list_order(&m_for_sort));
         report.stats.entities_discovered = records.len();
         if records.len() > complete_final {
             report.notes.push(format!(
@@ -26951,6 +27005,49 @@ mod tests {
             count_untried(&m, &store, &HashMap::new(), &HashMap::new()),
             1
         );
+    }
+
+    /// Every key of the shared order, in turn.
+    #[test]
+    fn rank_records_applies_every_key_in_order() {
+        let m = mission_with("colleges", &["in Catalonia"], &["name", "website", "email"]);
+        let row = |name: &str, web: &str, email: &str, c: ConstraintVerdict, g: f64| {
+            let mut r = Record::default();
+            r.fields.insert("name".into(), name.into());
+            r.fields.insert("website".into(), web.into());
+            r.fields.insert("email".into(), email.into());
+            r.constraint_status = vec![c];
+            r.grounding = g;
+            r
+        };
+        use ConstraintVerdict::*;
+        let mut rs = vec![
+            row("contradicted", "w", "e", Contradicts, 0.99),
+            row("zeta two", "", "", NotAddressed, 0.5),
+            row("alpha two", "", "", NotAddressed, 0.5),
+            row("one short", "w", "", NotAddressed, 0.1),
+            row("supported bare", "", "", Supports, 0.2),
+            row("better grounded", "", "", Supports, 0.9),
+            row("complete", "w", "e", Supports, 0.3),
+        ];
+        rank_records(&mut rs, &m, list_order(&m));
+        let names: Vec<&str> = rs.iter().map(|r| r.get("name")).collect();
+        assert_eq!(
+            names,
+            [
+                "complete",
+                "better grounded",
+                "supported bare",
+                "one short",
+                "alpha two",
+                "zeta two",
+                "contradicted"
+            ]
+        );
+        assert_eq!(list_order(&m), RecordOrder::Default);
+        let mut papers = m.clone();
+        papers.paper_list = true;
+        assert_eq!(list_order(&papers), RecordOrder::Papers);
     }
 
     #[test]

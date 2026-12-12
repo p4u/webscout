@@ -1721,9 +1721,7 @@ fn shape(report: &ScoutReport, limit: Option<usize>) -> Shown {
         .iter()
         .filter(|x| crate::scout::is_complete(x, &mission))
         .count();
-    // Stable: ties keep the run's order.
-    r.records
-        .sort_by_key(|x| !crate::scout::is_complete(x, &mission));
+    crate::scout::rank_records(&mut r.records, &mission, crate::scout::list_order(&mission));
     if let Some(n) = limit {
         r.records.truncate(n);
     }
