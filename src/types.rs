@@ -636,6 +636,9 @@ pub enum ConstraintVerdict {
     /// field is never mistaken for a verified one.
     #[default]
     Unchecked,
+    /// Met by a labelled estimate (an "(estimated: …)" value, or Jev's
+    /// `d{n}`), not by a stated fact. Never `is_satisfied`.
+    Estimated,
 }
 
 impl ConstraintVerdict {
@@ -654,6 +657,7 @@ impl ConstraintVerdict {
             ConstraintVerdict::Ambiguous => "ambiguous",
             ConstraintVerdict::Mixed => "mixed",
             ConstraintVerdict::Unchecked => "unchecked",
+            ConstraintVerdict::Estimated => "estimated",
         }
     }
 
@@ -758,6 +762,8 @@ pub fn merge_constraint_status(
             (Some(x), Some(y)) => {
                 if x.is_satisfied() || y.is_satisfied() {
                     ConstraintVerdict::Supports
+                } else if x == ConstraintVerdict::Estimated || y == ConstraintVerdict::Estimated {
+                    ConstraintVerdict::Estimated
                 } else if x == ConstraintVerdict::Unchecked {
                     y
                 } else {
@@ -1239,6 +1245,10 @@ pub struct Stats {
     /// counted in `excluded_contradicted`).
     #[serde(default)]
     pub type_excluded: usize,
+
+    /// Rows that meet every requirement only by a labelled estimate.
+    #[serde(default)]
+    pub records_estimated: usize,
 }
 
 impl Stats {
@@ -1621,6 +1631,14 @@ mod tests {
             EntityBinding::Related.merge(EntityBinding::Same),
             EntityBinding::Same
         );
+    }
+
+    #[test]
+    fn an_estimated_verdict_reads_and_writes_as_estimated() {
+        let v = ConstraintVerdict::Estimated;
+        assert_eq!(serde_json::to_value(v).unwrap(), "estimated");
+        assert_eq!(v.as_str(), "estimated");
+        assert!(!v.is_satisfied());
     }
 
     #[test]

@@ -454,6 +454,10 @@ pub fn gloss(report: &ScoutReport) -> String {
         (report.records.len(), report.records.len())
     };
     match report.outcome {
+        Outcome::Complete if harvest && report.stats.records_estimated > 0 => format!(
+            "collected {complete} verified records and {} met by estimate",
+            report.stats.records_estimated
+        ),
         Outcome::Complete if harvest => {
             format!("collected {complete} verified records")
         }
@@ -819,6 +823,20 @@ mod tests {
         let g = gloss(&r);
         assert!(!g.contains("of the 0"), "{g}");
         assert!(g.starts_with("found 1 records"), "{g}");
+    }
+
+    /// Rows met by estimate are named, not left to read as a shortfall.
+    #[test]
+    fn complete_gloss_counts_estimated_rows() {
+        let mut r = sample();
+        r.outcome = Outcome::Complete;
+        r.stats.records_found = 10;
+        r.stats.records_complete = 4;
+        r.stats.records_estimated = 6;
+        assert_eq!(
+            gloss(&r),
+            "collected 4 verified records and 6 met by estimate"
+        );
     }
 
     #[test]

@@ -562,6 +562,12 @@ pub fn catalogue() -> Vec<OptionGroup> {
                     d.type_check,
                     "For lists: keep only items that are of the kind asked for (a list of colleges drops the signatories, sponsors and section headings on the same page). Turn it off when the pages never say what their items are.",
                 ),
+                bool_opt(
+                    "allow_estimates",
+                    "Count estimated dates",
+                    d.allow_estimates,
+                    "For lists with a date condition (\"elections in 2027\"): count an item whose date is worked out from stated facts (a mandate's start plus its term) and labelled as an estimate. Turn it off to count only items whose date is stated.",
+                ),
                 string_opt(
                     "urls",
                     "Pages to read",
@@ -1105,6 +1111,7 @@ impl RunOptions {
                 "no_plan" => out.tune.research_plan = !want_bool(spec, v)?,
                 "no_search_cache" => out.tune.search_cache = !want_bool(spec, v)?,
                 "type_check" => out.tune.type_check = want_bool(spec, v)?,
+                "allow_estimates" => out.tune.allow_estimates = want_bool(spec, v)?,
                 "no_follow" => out.follow = !want_bool(spec, v)?,
                 "no_enrich" => out.enrich = !want_bool(spec, v)?,
                 "no_auto" => out.auto = !want_bool(spec, v)?,

@@ -586,6 +586,11 @@ pub struct Tunables {
     /// list of professional colleges (2026-12-12, CRM baseline).
     pub type_check: bool,
 
+    /// Lists: rows that meet a time criterion by a labelled estimate count
+    /// toward the target (today's rule: the Aragón runs completed six rows
+    /// that way); off is the strict mode.
+    pub allow_estimates: bool,
+
     /// Minimum Jev probability that a generated query would name entities
     /// matching the anchors and filters, before we bother searching it. P4:
     /// spending a search on a query Jev says would be about the wrong topic
@@ -735,6 +740,7 @@ impl Default for Tunables {
             enrich_results_per_query: 5,
             research_plan: true,
             type_check: true,
+            allow_estimates: true,
 
             search_lane_timeout: Duration::from_secs(20),
             search_cache: true,
