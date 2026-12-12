@@ -131,6 +131,16 @@ struct Cli {
     )]
     mcp_max_running: usize,
 
+    /// Most MCP searches that may wait for a running slot; 0 refuses when
+    /// every slot is taken. Falls back to $WEBSCOUT_MCP_MAX_QUEUED.
+    #[arg(
+        long,
+        value_name = "N",
+        env = "WEBSCOUT_MCP_MAX_QUEUED",
+        default_value_t = crate::mcp::MCP_QUEUE_MAX
+    )]
+    mcp_max_queued: usize,
+
     /// Output format.
     #[arg(short, long, value_enum, default_value = "terminal")]
     format: Format,
@@ -641,6 +651,7 @@ async fn run(cli: Cli) -> Result<i32> {
         )
         .with_academic(cli.academic)
         .with_mcp(cli.mcp_token.clone(), cli.mcp_max_running)
+        .with_mcp_max_queued(cli.mcp_max_queued)
         .with_ui_dir(cli.ui_dir.clone())
         .with_password(cli.password.clone())
         .with_data_dir(

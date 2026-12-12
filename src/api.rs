@@ -1370,6 +1370,12 @@ impl AppState {
         self
     }
 
+    /// Most MCP searches that may wait for a running slot.
+    pub fn with_mcp_max_queued(mut self, max_queued: usize) -> Self {
+        self.mcp.set_max_queued(max_queued);
+        self
+    }
+
     /// UI streams and MCP searches whose run is still going.
     pub(crate) fn running_now(&self) -> usize {
         self.ui_in_flight.load(Ordering::Relaxed) + self.mcp.running()

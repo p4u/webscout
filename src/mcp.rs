@@ -60,6 +60,13 @@ const MAX_JOBS: usize = 100;
 /// on `start_search` must not be able to fan out without bound.
 pub const DEFAULT_MAX_RUNNING: usize = 4;
 
+/// Searches that may wait for a running slot. A CRM backfill of 500 rows
+/// had to retry by hand when a full server refused (2026-12-12).
+pub const MCP_QUEUE_MAX: usize = 1000;
+
+/// Finished runs whose median duration sets `retry_after_seconds`.
+const RECENT_DURATIONS: usize = 20;
+
 /// Longest a single `get_search_result` call may block. Short on purpose: a
 /// client checking every ten seconds or so is cheap for this server, and a
 /// short call keeps well inside any client's tool timeout.
@@ -90,7 +97,10 @@ To use it, call `search` with the request in plain language. It waits about 10 s
 quick question may be answered in that call. Otherwise the result has status \"running\" and a \
 request_id: call `get_search_result` with it, and keep calling while the status is still \
 \"running\" — each call waits about 10 seconds for the search, so call again straight away, \
-without sleeping. Questions usually take 15 seconds to 2 minutes; lists can take many minutes. Never start the same search twice. Use detail=\"full\" on \
+without sleeping. Questions usually take 15 seconds to 2 minutes; lists can take many minutes. A search the \
+server cannot start yet has status \"queued\": treat it as running and keep calling \
+`get_search_result`. Never start the same search twice; an identical request while the first is \
+queued or running returns that search, with `deduplicated` true. Use detail=\"full\" on \
 get_search_result for sources, notes, cost and run statistics. An outcome of \"empty\" means \
 nothing could be verified, not that the thing does not exist. `start_search` returns at once \
 without waiting, for long searches you want to run in the background while doing other work. \
@@ -104,12 +114,69 @@ scholarly sources, each labelled where it applies (preprint, abstract only, retr
 
 // ------------------------------------------------------------------- state --
 
+/// Searches waiting for a running slot, oldest first. Plain methods over
+/// any item, so the queue rules are tested without a `Scout`.
+#[derive(Debug)]
+struct RunQueue<T> {
+    items: VecDeque<(String, T)>,
+}
+
+impl<T> Default for RunQueue<T> {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+        }
+    }
+}
+
+impl<T: Clone> RunQueue<T> {
+    fn push(&mut self, id: &str, item: T) {
+        self.items.push_back((id.to_string(), item));
+    }
+
+    /// 1-based place in the queue.
+    fn position(&self, id: &str) -> Option<usize> {
+        self.items.iter().position(|(i, _)| i == id).map(|p| p + 1)
+    }
+
+    fn remove(&mut self, id: &str) -> Option<T> {
+        let at = self.items.iter().position(|(i, _)| i == id)?;
+        self.items.remove(at).map(|(_, t)| t)
+    }
+
+    /// The items that may start with `running` of `max` slots taken.
+    fn pop_ready(&mut self, running: usize, max: usize) -> Vec<T> {
+        let free = max.saturating_sub(running).min(self.items.len());
+        self.items.drain(..free).map(|(_, t)| t).collect()
+    }
+
+    fn find_duplicate(&self, same: impl Fn(&T) -> bool) -> Option<T> {
+        self.items
+            .iter()
+            .find(|(_, t)| same(t))
+            .map(|(_, t)| t.clone())
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
 /// Everything the MCP endpoint keeps between calls.
 pub struct McpState {
     /// `None` disables the endpoint entirely.
     token: Option<String>,
     max_running: usize,
+    /// Most searches waiting; 0 refuses when every slot is taken.
+    max_queued: usize,
     jobs: Mutex<VecDeque<Arc<Job>>>,
+    /// Lock order: `pending`, then `jobs`, then a job's `state`. Settling
+    /// never holds `pending`, and dispatch is serialized by it.
+    pending: Mutex<RunQueue<Arc<Job>>>,
+    /// Durations (ms) of the last finished runs, newest last.
+    durations: Mutex<VecDeque<u64>>,
+    /// When this process started, as the clock part of a run id.
+    started_nanos: u128,
 }
 
 impl McpState {
@@ -120,7 +187,65 @@ impl McpState {
         Self {
             token,
             max_running: max_running.max(1),
+            max_queued: MCP_QUEUE_MAX,
             jobs: Mutex::new(VecDeque::new()),
+            pending: Mutex::new(RunQueue::default()),
+            durations: Mutex::new(VecDeque::new()),
+            started_nanos: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        }
+    }
+
+    /// Most searches that may wait; 0 refuses whenever every slot is taken.
+    pub(crate) fn set_max_queued(&mut self, max_queued: usize) {
+        self.max_queued = max_queued;
+    }
+
+    /// The queue. A panic under the lock leaves it usable: its methods keep
+    /// no invariant across a panic, and an unusable queue would refuse every
+    /// later search until a restart.
+    fn pending(&self) -> std::sync::MutexGuard<'_, RunQueue<Arc<Job>>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 1-based place of a queued search, recomputed on every read.
+    fn position(&self, id: &str) -> Option<usize> {
+        self.pending().position(id)
+    }
+
+    fn queued(&self) -> usize {
+        self.pending().len()
+    }
+
+    fn note_duration(&self, ms: u64) {
+        if let Ok(mut d) = self.durations.lock() {
+            d.push_back(ms);
+            while d.len() > RECENT_DURATIONS {
+                d.pop_front();
+            }
+        }
+    }
+
+    /// How long a refused caller should wait: the queue's share of the
+    /// running slots times the median recent run, 60 s when none finished.
+    fn retry_after_seconds(&self, queued: usize) -> u64 {
+        let median = self.durations.lock().ok().and_then(|d| {
+            let mut v: Vec<u64> = d.iter().copied().collect();
+            v.sort_unstable();
+            v.get(v.len() / 2).copied()
+        });
+        match median {
+            Some(ms) => {
+                let per = ms.div_ceil(1000).max(1);
+                (queued as u64 * per)
+                    .div_ceil(self.max_running as u64)
+                    .max(1)
+            }
+            None => 60,
         }
     }
 
@@ -153,12 +278,25 @@ impl McpState {
             .unwrap_or(0)
     }
 
+    /// A queued or running search identical to `key`. Takes the queue the
+    /// caller holds, so the check and the enqueue are one step.
+    fn duplicate_of(&self, pending: &RunQueue<Arc<Job>>, key: &str) -> Option<Arc<Job>> {
+        pending.find_duplicate(|j| j.key == key).or_else(|| {
+            self.jobs
+                .lock()
+                .ok()?
+                .iter()
+                .find(|j| j.key == key && j.is_running())
+                .cloned()
+        })
+    }
+
     fn insert(&self, job: Arc<Job>) {
         let Ok(mut jobs) = self.jobs.lock() else {
             return;
         };
-        while jobs.len() >= MAX_JOBS {
-            match jobs.iter().position(|j| !j.is_running()) {
+        while jobs.iter().filter(|j| !j.is_active()).count() >= MAX_JOBS {
+            match jobs.iter().position(|j| !j.is_active()) {
                 Some(i) => {
                     jobs.remove(i);
                 }
@@ -178,6 +316,7 @@ impl McpState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
+    Queued,
     Running,
     Finished,
     Failed,
@@ -188,7 +327,7 @@ enum Status {
 fn refusal_for(status: Status) -> Option<crate::thread::ParentRefusal> {
     use crate::thread::ParentRefusal;
     match status {
-        Status::Running => Some(ParentRefusal::Running),
+        Status::Queued | Status::Running => Some(ParentRefusal::Running),
         Status::Failed | Status::Cancelled => Some(ParentRefusal::DidNotFinish),
         Status::Finished => None,
     }
@@ -197,6 +336,7 @@ fn refusal_for(status: Status) -> Option<crate::thread::ParentRefusal> {
 impl Status {
     fn as_str(self) -> &'static str {
         match self {
+            Status::Queued => "queued",
             Status::Running => "running",
             Status::Finished => "finished",
             Status::Failed => "failed",
@@ -207,6 +347,8 @@ impl Status {
 
 struct JobState {
     status: Status,
+    /// When the run started; `None` while queued.
+    started: Option<Instant>,
     last: Option<ProgressEvent>,
     recent: VecDeque<(u64, String)>,
     report: Option<Arc<ScoutReport>>,
@@ -222,34 +364,95 @@ struct Job {
     id: String,
     query: String,
     options: Map<String, Value>,
+    /// Query, options and `follow_up_of`: identical requests share a job.
+    key: String,
     started_at: String,
-    started: Instant,
-    scout: Arc<Scout>,
+    /// Validated at enqueue; the scout is built from them at dispatch.
+    opts: RunOptions,
+    thread: Mutex<Option<crate::thread::ThreadContext>>,
+    scout: std::sync::OnceLock<Arc<Scout>>,
     state: Mutex<JobState>,
     done: tokio::sync::watch::Sender<bool>,
+    /// Flips when the run starts, so a wait on a queued search wakes.
+    begun: tokio::sync::watch::Sender<bool>,
     abort: Mutex<Option<tokio::task::AbortHandle>>,
     /// The run-log entry as known at the start, completed when it settles.
     record: crate::stats::RunRecord,
 }
 
 impl Job {
-    fn is_running(&self) -> bool {
-        self.state
-            .lock()
-            .map(|s| s.status == Status::Running)
-            .unwrap_or(false)
+    fn new(
+        id: &str,
+        query: &str,
+        options: Map<String, Value>,
+        key: String,
+        opts: RunOptions,
+        thread: Option<crate::thread::ThreadContext>,
+    ) -> Self {
+        let record = crate::stats::RunRecord::begin(id, query, "mcp", opts.preset.as_str());
+        Self {
+            id: id.to_string(),
+            query: query.to_string(),
+            options,
+            key,
+            started_at: now_rfc3339(),
+            opts,
+            thread: Mutex::new(thread),
+            scout: std::sync::OnceLock::new(),
+            state: Mutex::new(JobState {
+                status: Status::Queued,
+                started: None,
+                last: None,
+                recent: VecDeque::new(),
+                report: None,
+                formats: BTreeMap::new(),
+                error: None,
+                elapsed_ms: None,
+                final_usage: None,
+            }),
+            done: tokio::sync::watch::channel(false).0,
+            begun: tokio::sync::watch::channel(false).0,
+            abort: Mutex::new(None),
+            record,
+        }
     }
 
+    fn status(&self) -> Option<Status> {
+        self.state.lock().ok().map(|s| s.status)
+    }
+
+    fn is_running(&self) -> bool {
+        self.status() == Some(Status::Running)
+    }
+
+    /// Queued or running: not settled yet.
+    fn is_active(&self) -> bool {
+        matches!(self.status(), Some(Status::Queued | Status::Running))
+    }
+
+    /// Mark the run started.
+    fn begin(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.status = Status::Running;
+            s.started = Some(Instant::now());
+        }
+        self.begun.send_replace(true);
+    }
+
+    /// Time since the run started; 0 for one that never did.
     fn elapsed_ms(&self) -> u64 {
         self.state
             .lock()
             .ok()
-            .and_then(|s| s.elapsed_ms)
-            .unwrap_or_else(|| self.started.elapsed().as_millis() as u64)
+            .and_then(|s| {
+                s.elapsed_ms
+                    .or_else(|| s.started.map(|t| t.elapsed().as_millis() as u64))
+            })
+            .unwrap_or(0)
     }
 
     fn record(&self, ev: ProgressEvent) {
-        let at = self.started.elapsed().as_secs();
+        let at = self.elapsed_ms() / 1000;
         if let Ok(mut s) = self.state.lock() {
             let line = match ev.round {
                 Some(r) => format!("[{}] round {r}: {}", ev.stage, ev.message),
@@ -269,17 +472,18 @@ impl Job {
     fn settle(&self, f: impl FnOnce(&mut JobState)) -> bool {
         let mut settled = false;
         if let Ok(mut s) = self.state.lock() {
-            if s.status != Status::Running {
+            if !matches!(s.status, Status::Queued | Status::Running) {
                 return false;
             }
             f(&mut s);
-            s.elapsed_ms = Some(self.started.elapsed().as_millis() as u64);
+            s.elapsed_ms = Some(s.started.map_or(0, |t| t.elapsed().as_millis() as u64));
             settled = true;
         }
-        let _ = self.done.send(true);
+        self.done.send_replace(true);
         settled
     }
 
+    /// What the run spent so far; nothing before it has a scout.
     fn usage(&self) -> UsageSnapshot {
         if let Ok(s) = self.state.lock() {
             if let Some(r) = &s.report {
@@ -289,7 +493,163 @@ impl Job {
                 return u;
             }
         }
-        UsageSnapshot::sample(&self.scout)
+        self.scout
+            .get()
+            .map(|sc| UsageSnapshot::sample(sc))
+            .unwrap_or_default()
+    }
+}
+
+/// Settles a run whose task ended without settling it (a panic, an abort)
+/// and starts the next queued one, so a dead task cannot wedge the queue.
+struct RunGuard {
+    app: Arc<AppState>,
+    job: Arc<Job>,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if self.job.is_running() {
+            let usage = self.job.usage();
+            let ms = self.job.elapsed_ms();
+            let rec = self
+                .job
+                .record
+                .clone()
+                .failed("the run ended unexpectedly", ms, &usage);
+            if self.job.settle(|s| {
+                s.status = Status::Failed;
+                s.error = Some("the run ended unexpectedly".into());
+                s.final_usage = Some(usage);
+            }) {
+                tracing::warn!(run_id = %self.job.id, "mcp search ended without settling");
+                self.app.stats.append(rec);
+            }
+        }
+        dispatch(&self.app);
+    }
+}
+
+/// Start queued searches while running slots are free. Scouts are built
+/// under `pending` (which serializes dispatch); runs are spawned after it
+/// is released.
+fn dispatch(app: &Arc<AppState>) {
+    let mut ready = Vec::new();
+    {
+        let mut pending = app.mcp.pending();
+        loop {
+            let batch = pending.pop_ready(app.mcp.running(), app.mcp.max_running);
+            if batch.is_empty() {
+                break;
+            }
+            for job in batch {
+                let (tx, rx) = tokio::sync::mpsc::channel(crate::api::PROGRESS_BUFFER);
+                let thread = job.thread.lock().ok().and_then(|mut t| t.take());
+                match app.build_scout(&job.opts, tx) {
+                    Ok(sc) => {
+                        let _ = job.scout.set(Arc::new(sc.with_thread(thread)));
+                        job.begin();
+                        ready.push((job, rx));
+                    }
+                    Err(e) => {
+                        let msg = format!("could not start the search: {e}");
+                        tracing::warn!(run_id = %job.id, error = %e, "mcp search could not start");
+                        let rec = job
+                            .record
+                            .clone()
+                            .failed(&msg, 0, &UsageSnapshot::default());
+                        if job.settle(|s| {
+                            s.status = Status::Failed;
+                            s.error = Some(msg);
+                        }) {
+                            app.stats.append(rec);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (job, rx) in ready {
+        let Some(scout) = job.scout.get().cloned() else {
+            continue;
+        };
+        let fut = {
+            let query = job.query.clone();
+            async move { scout.run(&query).await }
+        };
+        spawn_run(app, job, fut, rx);
+    }
+}
+
+/// Run one search to its end and settle it; its guard settles it if the
+/// task dies first, and starts the next queued search either way.
+fn spawn_run(
+    app: &Arc<AppState>,
+    job: Arc<Job>,
+    fut: impl std::future::Future<Output = anyhow::Result<ScoutReport>> + Send + 'static,
+    mut rx: tokio::sync::mpsc::Receiver<ProgressEvent>,
+) {
+    tracing::info!(run_id = %job.id, query = %job.query, "mcp search starting");
+    let task = {
+        let job = job.clone();
+        let app = app.clone();
+        // Built here and moved in: a task aborted before its first poll
+        // drops its captures, but never runs a line of its body.
+        let guard = RunGuard {
+            app: app.clone(),
+            job: job.clone(),
+        };
+        tokio::spawn(async move {
+            let _guard = guard;
+            tokio::pin!(fut);
+            let res = loop {
+                tokio::select! {
+                    biased;
+                    Some(ev) = rx.recv() => job.record(ev),
+                    res = &mut fut => break res,
+                }
+            };
+            while let Ok(ev) = rx.try_recv() {
+                job.record(ev);
+            }
+            match res {
+                Ok(report) => {
+                    let formats = render_all(&report);
+                    // Downloadable from the UI's endpoint too, like a UI run.
+                    app.store_run(job.id.clone(), formats.clone());
+                    tracing::info!(run_id = %job.id, outcome = report.outcome.as_str(), "mcp search finished");
+                    let rec = job.record.clone().finished(&report);
+                    app.mcp.note_duration(job.elapsed_ms());
+                    if job.settle(|s| {
+                        s.status = Status::Finished;
+                        s.report = Some(Arc::new(report));
+                        s.formats = formats;
+                    }) {
+                        app.stats.append(rec);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(run_id = %job.id, error = %e, "mcp search failed");
+                    let usage = job.usage();
+                    let ms = job.elapsed_ms();
+                    let rec = job.record.clone().failed(&e.to_string(), ms, &usage);
+                    if job.settle(|s| {
+                        s.status = Status::Failed;
+                        s.error = Some(e.to_string());
+                        s.final_usage = Some(usage);
+                    }) {
+                        app.stats.append(rec);
+                    }
+                }
+            }
+        })
+    };
+    if let Ok(mut a) = job.abort.lock() {
+        *a = Some(task.abort_handle());
+    }
+    // Cancelled between `begin` and here: `cancel` found no handle to abort.
+    if !job.is_running() {
+        task.abort();
     }
 }
 
@@ -749,7 +1109,7 @@ async fn call_tool(app: &Arc<AppState>, params: &Value) -> Result<Value, (i64, S
         "search" => search(app, &args).await,
         "start_search" => start_search(app, &args),
         "get_search_result" => get_search_result(app, &args).await,
-        "get_search_status" => with_job(app, &args, |job| tool_json(status_json(job))),
+        "get_search_status" => with_job(app, &args, |job| tool_json(status_json(app, job))),
         "cancel_search" => with_job(app, &args, |job| cancel(app, job)),
         "list_searches" => list_searches(app),
         "list_search_options" => list_search_options(),
@@ -776,23 +1136,49 @@ fn lookup(app: &Arc<AppState>, args: &Map<String, Value>) -> Result<Arc<Job>, Va
     else {
         return Err(tool_error("request_id is required."));
     };
-    app.mcp.find(id).ok_or_else(|| {
-        tool_error(format!(
-            "No search with request_id \"{id}\". The server remembers the last {MAX_JOBS} searches until it restarts; list_searches shows them."
-        ))
-    })
+    app.mcp
+        .find(id)
+        .ok_or_else(|| tool_error(unknown_id_message(id, app.mcp.started_nanos)))
 }
 
 fn start_search(app: &Arc<AppState>, args: &Map<String, Value>) -> Value {
     match launch(app, args) {
-        Ok(job) => tool_json(json!({
-            "request_id": job.id,
-            "status": "running",
-            "query": job.query,
-            "next": "Call get_search_result with this request_id; it waits for the result. Repeat while status is running.",
-        })),
+        Ok((job, dup)) => {
+            let mut v = match job.status() {
+                Some(Status::Queued) => queued_json(app, &job),
+                _ => json!({
+                    "request_id": job.id,
+                    "status": job.status().map_or("unknown", Status::as_str),
+                    "query": job.query,
+                    "next": "Call get_search_result with this request_id; it waits for the result. Repeat while status is running.",
+                }),
+            };
+            if dup {
+                v["deduplicated"] = json!(true);
+            }
+            tool_json(v)
+        }
         Err(e) => e,
     }
+}
+
+/// A queued search as `start_search` and `get_search_result` report it.
+fn queued_json(app: &AppState, job: &Job) -> Value {
+    let position = app.mcp.position(&job.id).unwrap_or(1);
+    let ahead = position - 1;
+    let running = app.mcp.running();
+    json!({
+        "request_id": job.id,
+        "status": "queued",
+        "query": job.query,
+        "position": position,
+        "queued_ahead": ahead,
+        "running": running,
+        "max_running": app.mcp.max_running,
+        "next": format!(
+            "Queued behind {ahead} waiting and {running} running searches. Treat queued as running: call get_search_result with this request_id; it waits for the search to start or finish."
+        ),
+    })
 }
 
 /// `search`: start, then wait in the same call. Most questions finish inside
@@ -807,12 +1193,51 @@ async fn search(app: &Arc<AppState>, args: &Map<String, Value>) -> Value {
         }
     }
     match launch(app, &run_args) {
-        Ok(job) => result_for(job, &read_args, SEARCH_WAIT_SECS).await,
+        Ok((job, dup)) => {
+            let mut v = result_for(app, job, &read_args, SEARCH_WAIT_SECS).await;
+            if dup && let Some(sc) = v.get_mut("structuredContent") {
+                sc["deduplicated"] = json!(true);
+            }
+            v
+        }
         Err(e) => e,
     }
 }
 
-/// Validate a start request and spawn its run. `Err` is the tool error to return.
+/// The identity of a request for deduplication.
+fn dedupe_key(query: &str, options: &Map<String, Value>, follow_up_of: Option<&Value>) -> String {
+    json!([query, options, follow_up_of]).to_string()
+}
+
+/// The `queue_full` refusal: how full, and when to try again.
+fn queue_full(app: &AppState) -> Value {
+    let queued = app.mcp.queued();
+    tool_error(
+        json!({
+            "error": "queue_full",
+            "queued": queued,
+            "max_queued": app.mcp.max_queued,
+            "retry_after_seconds": app.mcp.retry_after_seconds(queued),
+        })
+        .to_string(),
+    )
+}
+
+/// An id this process does not know and the disk does not hold. One issued
+/// before this process started may have been lost in the restart.
+fn unknown_id_message(id: &str, started_nanos: u128) -> String {
+    let issued = id
+        .split('-')
+        .next()
+        .and_then(|h| u128::from_str_radix(h, 16).ok());
+    match issued {
+        Some(n) if n < started_nanos => "This id is not known to this server, which restarted after it was issued. If the search had not finished it was lost; start it again.".to_string(),
+        _ => format!(
+            "No search with request_id \"{id}\". The server remembers the last {MAX_JOBS} searches until it restarts; list_searches shows them."
+        ),
+    }
+}
+
 /// An array for a `LIST_OPTIONS` option becomes the comma-separated string
 /// the catalogue takes; anything else is left for it to reject.
 fn join_list_options(options: &mut Map<String, Value>) {
@@ -826,7 +1251,9 @@ fn join_list_options(options: &mut Map<String, Value>) {
     }
 }
 
-fn launch(app: &Arc<AppState>, args: &Map<String, Value>) -> Result<Arc<Job>, Value> {
+/// Validate a request and queue it; it starts at once when a slot is free.
+/// `Ok` carries the job and whether it was an existing identical one.
+fn launch(app: &Arc<AppState>, args: &Map<String, Value>) -> Result<(Arc<Job>, bool), Value> {
     let query = args
         .get("query")
         .and_then(Value::as_str)
@@ -888,121 +1315,67 @@ fn launch(app: &Arc<AppState>, args: &Map<String, Value>) -> Result<Arc<Job>, Va
         }
     };
 
-    let running = app.mcp.running();
-    if running >= app.mcp.max_running {
-        return Err(tool_error(format!(
-            "{running} searches are already running, the most this server allows at once. Wait for one to finish (get_search_result) or stop one (cancel_search), then try again."
-        )));
-    }
-
-    let (tx, mut rx) = tokio::sync::mpsc::channel(crate::api::PROGRESS_BUFFER);
-    let scout = match app.build_scout(&opts, tx) {
-        Ok(s) => Arc::new(s.with_thread(thread)),
-        Err(e) => return Err(tool_error(format!("could not start the search: {e}"))),
+    // Identical to a search still queued or running: that search, not a
+    // second paid run for a client that loops on start_search.
+    let key = dedupe_key(query, &options, args.get("follow_up_of"));
+    let job = {
+        // Duplicate check, capacity check and enqueue under one `pending`
+        // lock: two identical requests arriving together are one search, and
+        // two launches cannot both take the last place.
+        let mut pending = app.mcp.pending();
+        if let Some(job) = app.mcp.duplicate_of(&pending, &key) {
+            return Ok((job, true));
+        }
+        if app.mcp.running() + pending.len() >= app.mcp.max_running + app.mcp.max_queued {
+            drop(pending);
+            return Err(queue_full(app));
+        }
+        let id = new_run_id();
+        let job = Arc::new(Job::new(&id, query, options, key, opts, thread));
+        app.mcp.insert(job.clone());
+        pending.push(&id, job.clone());
+        job
     };
-
-    let id = new_run_id();
-    let record = crate::stats::RunRecord::begin(&id, query, "mcp", opts.preset.as_str());
-    let (done, _) = tokio::sync::watch::channel(false);
-    let job = Arc::new(Job {
-        id: id.clone(),
-        query: query.to_string(),
-        options,
-        started_at: now_rfc3339(),
-        started: Instant::now(),
-        scout: scout.clone(),
-        state: Mutex::new(JobState {
-            status: Status::Running,
-            last: None,
-            recent: VecDeque::new(),
-            report: None,
-            formats: BTreeMap::new(),
-            error: None,
-            elapsed_ms: None,
-            final_usage: None,
-        }),
-        done,
-        abort: Mutex::new(None),
-        record,
-    });
-    app.mcp.insert(job.clone());
-    tracing::info!(run_id = %id, query = %query, "mcp search starting");
-
-    let task = {
-        let job = job.clone();
-        let app = app.clone();
-        let query = query.to_string();
-        tokio::spawn(async move {
-            let fut = scout.run(&query);
-            tokio::pin!(fut);
-            let res = loop {
-                tokio::select! {
-                    biased;
-                    Some(ev) = rx.recv() => job.record(ev),
-                    res = &mut fut => break res,
-                }
-            };
-            while let Ok(ev) = rx.try_recv() {
-                job.record(ev);
-            }
-            match res {
-                Ok(report) => {
-                    let formats = render_all(&report);
-                    // Downloadable from the UI's endpoint too, like a UI run.
-                    app.store_run(job.id.clone(), formats.clone());
-                    tracing::info!(run_id = %job.id, outcome = report.outcome.as_str(), "mcp search finished");
-                    let rec = job.record.clone().finished(&report);
-                    if job.settle(|s| {
-                        s.status = Status::Finished;
-                        s.report = Some(Arc::new(report));
-                        s.formats = formats;
-                    }) {
-                        app.stats.append(rec);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(run_id = %job.id, error = %e, "mcp search failed");
-                    let usage = UsageSnapshot::sample(&scout);
-                    let ms = job.started.elapsed().as_millis() as u64;
-                    let rec = job.record.clone().failed(&e.to_string(), ms, &usage);
-                    if job.settle(|s| {
-                        s.status = Status::Failed;
-                        s.error = Some(e.to_string());
-                        s.final_usage = Some(usage);
-                    }) {
-                        app.stats.append(rec);
-                    }
-                }
-            }
-        })
-    };
-    if let Ok(mut a) = job.abort.lock() {
-        *a = Some(task.abort_handle());
+    dispatch(app);
+    // A free slot whose scout could not be built: say so now, as before
+    // there was a queue.
+    if job.status() == Some(Status::Failed) && job.elapsed_ms() == 0 {
+        let e = job.state.lock().ok().and_then(|s| s.error.clone());
+        return Err(tool_error(
+            e.unwrap_or_else(|| "could not start the search".into()),
+        ));
     }
-
-    Ok(job)
+    Ok((job, false))
 }
 
-fn cancel(app: &AppState, job: &Job) -> Value {
+fn cancel(app: &Arc<AppState>, job: &Job) -> Value {
+    // Never started: out of the queue, nothing spent, nothing to log.
+    let removed = app.mcp.pending().remove(&job.id).is_some();
+    if removed {
+        job.settle(|s| s.status = Status::Cancelled);
+        tracing::info!(run_id = %job.id, "queued mcp search cancelled");
+        return tool_json(json!({"request_id": job.id, "status": "cancelled", "cost_usd": 0.0}));
+    }
     if !job.is_running() {
         return tool_json(json!({
             "request_id": job.id,
-            "status": job.state.lock().map(|s| s.status.as_str()).unwrap_or("unknown"),
+            "status": job.status().map_or("unknown", Status::as_str),
             "message": "The search had already ended; nothing was cancelled.",
         }));
     }
-    let usage = UsageSnapshot::sample(&job.scout);
-    if let Ok(mut a) = job.abort.lock()
-        && let Some(h) = a.take()
-    {
-        h.abort();
-    }
-    let ms = job.started.elapsed().as_millis() as u64;
+    let usage = job.usage();
+    let ms = job.elapsed_ms();
+    // Settled before the abort, so the run's guard finds it cancelled.
     if job.settle(|s| {
         s.status = Status::Cancelled;
         s.final_usage = Some(usage);
     }) {
         app.stats.append(job.record.clone().cancelled(ms, &usage));
+    }
+    if let Ok(mut a) = job.abort.lock()
+        && let Some(h) = a.take()
+    {
+        h.abort();
     }
     tracing::info!(run_id = %job.id, "mcp search cancelled");
     tool_json(json!({"request_id": job.id, "status": "cancelled"}))
@@ -1025,14 +1398,18 @@ fn list_searches(app: &Arc<AppState>) -> Value {
                     )
                 })
                 .unwrap_or(("unknown", None));
-            json!({
+            let mut v = json!({
                 "request_id": j.id,
                 "status": status,
                 "outcome": outcome,
                 "query": j.query,
                 "started_at": j.started_at,
                 "elapsed_seconds": secs(j.elapsed_ms()),
-            })
+            });
+            if let Some(p) = app.mcp.position(&j.id) {
+                v["position"] = json!(p);
+            }
+            v
         })
         .collect();
     tool_json(json!({"searches": jobs}))
@@ -1116,8 +1493,10 @@ fn cost_json(u: &UsageSnapshot) -> Value {
     })
 }
 
-fn status_json(job: &Job) -> Value {
+fn status_json(app: &AppState, job: &Job) -> Value {
     let usage = job.usage();
+    let elapsed = job.elapsed_ms();
+    let position = app.mcp.position(&job.id);
     let Ok(s) = job.state.lock() else {
         return json!({"request_id": job.id, "status": "unknown"});
     };
@@ -1126,9 +1505,12 @@ fn status_json(job: &Job) -> Value {
         "status": s.status.as_str(),
         "query": job.query,
         "started_at": job.started_at,
-        "elapsed_seconds": secs(s.elapsed_ms.unwrap_or_else(|| job.started.elapsed().as_millis() as u64)),
+        "elapsed_seconds": secs(elapsed),
         "cost_so_far_usd": total_cost(&usage),
     });
+    if let Some(p) = position {
+        v["position"] = json!(p);
+    }
     if !job.options.is_empty() {
         v["options"] = Value::Object(job.options.clone());
     }
@@ -1146,6 +1528,11 @@ fn status_json(job: &Job) -> Value {
             .collect::<Vec<_>>()
     );
     match s.status {
+        Status::Queued => {
+            v["next"] = json!(
+                "Queued. Call get_search_result with this request_id; it waits for the search to start or finish."
+            )
+        }
         Status::Running => {
             v["next"] =
                 json!("Still running. Call get_search_result with this request_id to wait for it.")
@@ -1186,24 +1573,41 @@ async fn get_search_result(app: &Arc<AppState>, args: &Map<String, Value>) -> Va
             .load_run(id)
             .and_then(|r| r.formats.get("json").cloned())
     {
+        // The documented simple shape, so a result this process no longer
+        // holds (evicted, or from before a restart) reads like any other.
+        let simple = args
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("simple")
+            == "simple"
+            && args.get("format").is_none();
+        if simple && let Ok(report) = serde_json::from_str::<ScoutReport>(&json) {
+            let shown = shape(&report, row_limit(args, report.mission.target_count));
+            return tool_simple(simple_json(id, &shown));
+        }
         return match serde_json::from_str::<Value>(&json) {
             Ok(report) => tool_json(json!({
                 "request_id": id,
                 "status": "finished",
-                "note": "Recovered from the server's disk after a restart: the full report.",
+                "note": "Read from the server's stored reports: the full report.",
                 "report": report,
             })),
             Err(_) => tool_error("The stored report could not be read."),
         };
     }
     match lookup(app, args) {
-        Ok(job) => result_for(job, args, parse_wait(args)).await,
+        Ok(job) => result_for(app, job, args, parse_wait(args)).await,
         Err(e) => e,
     }
 }
 
 /// Wait up to `wait` seconds for a search, then report its result or progress.
-async fn result_for(job: Arc<Job>, args: &Map<String, Value>, wait: u64) -> Value {
+async fn result_for(
+    app: &Arc<AppState>,
+    job: Arc<Job>,
+    args: &Map<String, Value>,
+    wait: u64,
+) -> Value {
     let detail = args
         .get("detail")
         .and_then(Value::as_str)
@@ -1218,7 +1622,18 @@ async fn result_for(job: Arc<Job>, args: &Map<String, Value>, wait: u64) -> Valu
         return tool_error(format!("format must be one of {}.", FORMATS.join(", ")));
     }
 
-    if wait > 0 && job.is_running() {
+    if wait > 0 && job.status() == Some(Status::Queued) {
+        // A queued search: wait for it to start (or end).
+        let mut done = job.done.subscribe();
+        let mut begun = job.begun.subscribe();
+        let _ = tokio::time::timeout(Duration::from_secs(wait), async {
+            tokio::select! {
+                _ = done.wait_for(|d| *d) => {}
+                _ = begun.wait_for(|b| *b) => {}
+            }
+        })
+        .await;
+    } else if wait > 0 && job.is_running() {
         let mut rx = job.done.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(wait), rx.wait_for(|d| *d)).await;
     }
@@ -1236,8 +1651,9 @@ async fn result_for(job: Arc<Job>, args: &Map<String, Value>, wait: u64) -> Valu
     };
 
     match status {
+        Status::Queued => tool_json(queued_json(app, &job)),
         Status::Running => {
-            let st = status_json(&job);
+            let st = status_json(app, &job);
             let progress = st["message"].as_str().unwrap_or("starting");
             tool_json(json!({
                 "request_id": job.id,
@@ -1748,6 +2164,230 @@ mod tests {
         assert_eq!(o["fields"], "official_website,email");
         let opts = RunOptions::from_map(&o).unwrap();
         assert_eq!(opts.fields.unwrap(), ["official_website", "email"]);
+    }
+
+    #[test]
+    fn the_run_queue_is_fifo_with_positions() {
+        let mut q: RunQueue<u32> = RunQueue::default();
+        for (i, id) in ["a", "b", "c", "d"].iter().enumerate() {
+            q.push(id, i as u32);
+        }
+        assert_eq!(q.position("c"), Some(3));
+        assert_eq!(q.remove("b"), Some(1));
+        assert_eq!(q.position("c"), Some(2), "positions only move up");
+        assert_eq!(q.find_duplicate(|v| *v == 3), Some(3));
+        assert_eq!(q.find_duplicate(|v| *v == 9), None);
+        assert_eq!(q.pop_ready(3, 4), vec![0]);
+        assert_eq!(q.pop_ready(4, 4), Vec::<u32>::new());
+        assert_eq!(q.pop_ready(0, 4), vec![2, 3]);
+        assert_eq!(q.len(), 0);
+    }
+
+    fn queue_app(max_running: usize, max_queued: usize) -> Arc<AppState> {
+        let st = Arc::try_unwrap(app())
+            .ok()
+            .expect("sole owner")
+            .with_mcp(None, max_running)
+            .with_mcp_max_queued(max_queued);
+        Arc::new(st)
+    }
+
+    /// A search held by the server without a scout: queued or marked running.
+    fn fake_job(app: &Arc<AppState>, id: &str, query: &str, status: Status) -> Arc<Job> {
+        let key = dedupe_key(query, &Map::new(), None);
+        let job = Arc::new(Job::new(
+            id,
+            query,
+            Map::new(),
+            key,
+            RunOptions::default(),
+            None,
+        ));
+        app.mcp.insert(job.clone());
+        match status {
+            Status::Running => job.begin(),
+            Status::Queued => app.mcp.pending().push(id, job.clone()),
+            _ => {}
+        }
+        job
+    }
+
+    fn refusal_text(app: &Arc<AppState>, query: &str) -> String {
+        launch_error(app, json!({ "query": query }))
+    }
+
+    #[test]
+    fn a_full_queue_refuses_with_a_retry_hint() {
+        let app = queue_app(1, 1);
+        fake_job(&app, "r-1", "running one", Status::Running);
+        fake_job(&app, "q-1", "queued one", Status::Queued);
+        let e: Value = serde_json::from_str(&refusal_text(&app, "a third")).unwrap();
+        assert_eq!(e["error"], "queue_full");
+        assert_eq!(
+            (e["queued"].as_u64(), e["max_queued"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(e["retry_after_seconds"], 60, "no finished run yet");
+        app.mcp.note_duration(100_000);
+        let e: Value = serde_json::from_str(&refusal_text(&app, "a third")).unwrap();
+        assert_eq!(e["retry_after_seconds"], 100);
+    }
+
+    #[test]
+    fn with_no_queue_a_free_slot_starts_and_a_full_house_refuses() {
+        let app = queue_app(1, 0);
+        // The test server cannot build a scout: the attempt to start is the
+        // error, not a queue refusal.
+        let e = refusal_text(&app, "first");
+        assert!(e.contains("could not start the search"), "{e}");
+        fake_job(&app, "r-1", "running one", Status::Running);
+        assert!(refusal_text(&app, "second").contains("queue_full"));
+    }
+
+    #[test]
+    fn an_identical_request_returns_the_search_already_queued_or_running() {
+        let app = queue_app(1, 5);
+        fake_job(&app, "r-1", "busy", Status::Running);
+        fake_job(&app, "q-1", "same question", Status::Queued);
+        let v = start_search(&app, json!({"query": "same question"}).as_object().unwrap());
+        let sc = &v["structuredContent"];
+        assert_eq!(sc["request_id"], "q-1");
+        assert_eq!(sc["deduplicated"], true);
+        assert_eq!(sc["status"], "queued");
+        assert_eq!(sc["position"], 1);
+        assert_eq!(sc["running"], 1);
+        let v = start_search(&app, json!({"query": "busy"}).as_object().unwrap());
+        assert_eq!(v["structuredContent"]["request_id"], "r-1");
+        assert_eq!(v["structuredContent"]["deduplicated"], true);
+    }
+
+    #[test]
+    fn cancelling_a_queued_search_costs_nothing_and_moves_the_others_up() {
+        let app = queue_app(1, 5);
+        fake_job(&app, "r-1", "busy", Status::Running);
+        let a = fake_job(&app, "q-1", "first", Status::Queued);
+        let b = fake_job(&app, "q-2", "second", Status::Queued);
+        assert_eq!(app.mcp.position("q-2"), Some(2));
+        let v = cancel(&app, &a);
+        assert_eq!(v["structuredContent"]["status"], "cancelled");
+        assert_eq!(v["structuredContent"]["cost_usd"], 0.0);
+        assert_eq!(a.status(), Some(Status::Cancelled));
+        assert_eq!(a.elapsed_ms(), 0, "it never started");
+        assert_eq!(app.mcp.position("q-2"), Some(1));
+        assert_eq!(b.status(), Some(Status::Queued));
+        assert_eq!(
+            refusal_for(Status::Queued),
+            Some(crate::thread::ParentRefusal::Running)
+        );
+        let listed = list_searches(&app);
+        let rows = listed["structuredContent"]["searches"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let q2 = rows.iter().find(|r| r["request_id"] == "q-2").unwrap();
+        assert_eq!(
+            (q2["status"].as_str(), q2["position"].as_u64()),
+            (Some("queued"), Some(1))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_that_panics_frees_its_slot_for_the_next_search() {
+        let app = queue_app(1, 5);
+        let dead = fake_job(&app, "r-1", "will panic", Status::Running);
+        let next = fake_job(&app, "q-1", "waiting", Status::Queued);
+        let (_tx, rx) = tokio::sync::mpsc::channel(4);
+        spawn_run(&app, dead.clone(), async { panic!("run blew up") }, rx);
+        // Generous: the whole suite shares the machine's threads.
+        let mut done = dead.done.subscribe();
+        tokio::time::timeout(Duration::from_secs(30), done.wait_for(|d| *d))
+            .await
+            .expect("settled")
+            .unwrap();
+        assert_eq!(dead.status(), Some(Status::Failed));
+        let err = dead.state.lock().unwrap().error.clone();
+        assert_eq!(err.as_deref(), Some("the run ended unexpectedly"));
+        // The freed slot went to the queued search (whose scout the test
+        // server cannot build, so it fails to start rather than wait).
+        let mut done = next.done.subscribe();
+        tokio::time::timeout(Duration::from_secs(30), done.wait_for(|d| *d))
+            .await
+            .expect("dispatched")
+            .unwrap();
+        assert_eq!(app.mcp.position("q-1"), None);
+        assert_eq!(next.status(), Some(Status::Failed));
+    }
+
+    /// `watch::Sender::send` drops the value when nobody listens: a waiter
+    /// that subscribed after the settle waited out its whole timeout.
+    #[tokio::test]
+    async fn a_waiter_that_subscribes_after_the_settle_does_not_wait() {
+        let app = queue_app(1, 5);
+        let job = fake_job(&app, "r-1", "settled before anyone waited", Status::Running);
+        assert!(job.settle(|s| s.status = Status::Failed));
+        let mut done = job.done.subscribe();
+        tokio::time::timeout(Duration::from_millis(200), done.wait_for(|d| *d))
+            .await
+            .expect("seen at once")
+            .unwrap();
+        let queued = fake_job(&app, "q-1", "started before anyone waited", Status::Queued);
+        queued.begin();
+        let mut begun = queued.begun.subscribe();
+        tokio::time::timeout(Duration::from_millis(200), begun.wait_for(|b| *b))
+            .await
+            .expect("seen at once")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_finished_search_survives_a_long_queue() {
+        let app = queue_app(1, 500);
+        let done = fake_job(&app, "f-1", "finished", Status::Running);
+        assert!(done.settle(|s| s.status = Status::Finished));
+        for i in 0..MAX_JOBS + 5 {
+            fake_job(
+                &app,
+                &format!("q-{i}"),
+                &format!("waiting {i}"),
+                Status::Queued,
+            );
+        }
+        assert!(
+            app.mcp.find("f-1").is_some(),
+            "only finished searches count"
+        );
+        assert!(app.mcp.find("q-0").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_first_poll_still_frees_the_slot() {
+        let app = queue_app(1, 5);
+        let run = fake_job(&app, "r-1", "cancelled at once", Status::Running);
+        let next = fake_job(&app, "q-1", "waiting", Status::Queued);
+        let (_tx, rx) = tokio::sync::mpsc::channel(4);
+        // Current-thread runtime: the task is spawned but not polled yet.
+        spawn_run(&app, run.clone(), std::future::pending(), rx);
+        let v = cancel(&app, &run);
+        assert_eq!(v["structuredContent"]["status"], "cancelled");
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_ne!(
+            next.status(),
+            Some(Status::Queued),
+            "the freed slot went to the queue"
+        );
+    }
+
+    #[test]
+    fn an_unknown_id_from_before_a_restart_may_have_been_lost() {
+        let started = 0x1000u128;
+        let m = unknown_id_message("ff-1", started);
+        assert!(m.contains("restarted after it was issued"), "{m}");
+        let m = unknown_id_message("2000-1", started);
+        assert!(m.contains("No search with request_id"), "{m}");
+        assert!(unknown_id_message("junk", started).contains("No search"));
     }
 
     /// A list returns what was asked for, 50 when nothing was, all on 0.
