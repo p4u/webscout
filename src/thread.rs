@@ -500,6 +500,7 @@ mod tests {
             follow_up: None,
             run_date: Some("2026-12-01".into()),
             papers: Default::default(),
+            answer_fields: Vec::new(),
         }
     }
 

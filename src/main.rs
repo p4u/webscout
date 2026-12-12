@@ -1206,6 +1206,7 @@ mod main_tests {
             follow_up: None,
             run_date: None,
             papers: Default::default(),
+            answer_fields: Vec::new(),
         };
         report.stats.jev_cost_usd = 0.0037;
         report.stats.llm_requests = 3;
@@ -1233,6 +1234,7 @@ mod main_tests {
             follow_up: None,
             run_date: None,
             papers: Default::default(),
+            answer_fields: Vec::new(),
         };
         report.stats.llm_requests = 3;
         let s = run_summary(&report);

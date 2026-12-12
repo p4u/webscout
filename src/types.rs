@@ -1244,6 +1244,38 @@ pub struct StageTime {
     pub calls: u32,
 }
 
+/// Jev's verdict on one requested answer field (see `scout::field_status`).
+/// Clients treat `unverified` as `not_found`; it stays separate so a failed
+/// guard neither reads as an answer nor silently erases one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldStatus {
+    Found,
+    Estimated,
+    NotFound,
+    Unverified,
+}
+
+/// One requested field of an answer run, with its value copied from the
+/// verified prose.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnswerField {
+    /// Exactly as in `mission.fields`.
+    pub field: String,
+    /// Null when `not_found`, and when no value was written.
+    pub value: Option<String>,
+    pub status: FieldStatus,
+    /// `status == Estimated`.
+    pub estimated: bool,
+    /// The page of the first cited passage (URL fields: the cited passage
+    /// whose address is the value, when one is cited).
+    pub source_url: Option<String>,
+    /// 1-based indices into `evidence`: the citations on the value.
+    pub sources: Vec<usize>,
+    /// Jev's support for the value (`fv{i}`); `None` when not asked or failed.
+    pub support: Option<f64>,
+}
+
 /// Everything a run produced.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoutReport {
@@ -1292,6 +1324,10 @@ pub struct ScoutReport {
     /// (or sits on a preprint server), keyed by passage url.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub papers: BTreeMap<String, PaperMeta>,
+
+    /// Answer runs: one entry per requested field, in `mission.fields` order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answer_fields: Vec<AnswerField>,
 }
 
 /// How a follow-up run relates to the run it continues.
@@ -1658,6 +1694,43 @@ mod tests {
     }
 
     #[test]
+    fn answer_fields_round_trip_and_are_omitted_when_empty() {
+        let f = AnswerField {
+            field: "official_website".into(),
+            value: Some("https://ceesg.gal/".into()),
+            status: FieldStatus::NotFound,
+            estimated: false,
+            source_url: None,
+            sources: vec![9],
+            support: Some(0.91),
+        };
+        let v = serde_json::to_value(&f).unwrap();
+        assert_eq!(v["status"], "not_found");
+        assert_eq!(serde_json::from_value::<AnswerField>(v).unwrap(), f);
+        let mut r = ScoutReport {
+            query: "q".into(),
+            mission: Default::default(),
+            outcome: Outcome::Complete,
+            records: vec![],
+            answer: None,
+            evidence: vec![],
+            sources: vec![],
+            quarantined_sources: vec![],
+            notes: vec![],
+            stats: Default::default(),
+            follow_up: None,
+            run_date: None,
+            papers: Default::default(),
+            answer_fields: Vec::new(),
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("answer_fields").is_none());
+        r.answer_fields.push(f);
+        let back: ScoutReport = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(back.answer_fields.len(), 1);
+    }
+
+    #[test]
     fn total_cost_adds_openalex_and_is_unknown_when_a_slot_was_silent() {
         let mut st = Stats {
             jev_cost_usd: 0.0037,
@@ -1714,6 +1787,7 @@ mod tests {
             }),
             run_date: Some("2026-12-12".into()),
             papers: Default::default(),
+            answer_fields: Vec::new(),
         };
         let json = serde_json::to_value(&report).unwrap();
         let back: ScoutReport = serde_json::from_value(json.clone()).unwrap();

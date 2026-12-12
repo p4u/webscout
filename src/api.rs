@@ -1638,6 +1638,9 @@ fn result_json(report: &ScoutReport, format: Format, content: &str, run_id: &str
     if let Some(f) = &report.follow_up {
         v["follow_up"] = json!(f);
     }
+    if !report.answer_fields.is_empty() {
+        v["answer_fields"] = json!(report.answer_fields);
+    }
     v
 }
 
@@ -3645,6 +3648,7 @@ mod tests {
             follow_up: None,
             run_date: Some("2026-12-12".into()),
             papers: Default::default(),
+            answer_fields: Vec::new(),
         }
     }
 
@@ -3680,6 +3684,24 @@ mod tests {
             with["paper"].get("abstract_text").is_none(),
             "never shown as metadata"
         );
+    }
+
+    #[test]
+    fn the_result_line_carries_answer_fields_when_there_are_any() {
+        let mut r = report("q");
+        let v = result_json(&r, Format::Json, "", "id-1");
+        assert!(v.get("answer_fields").is_none());
+        r.answer_fields.push(crate::types::AnswerField {
+            field: "official_website".into(),
+            value: None,
+            status: crate::types::FieldStatus::NotFound,
+            estimated: false,
+            source_url: None,
+            sources: vec![],
+            support: None,
+        });
+        let v = result_json(&r, Format::Json, "", "id-1");
+        assert_eq!(v["answer_fields"][0]["status"], "not_found");
     }
 
     #[tokio::test]
@@ -3843,6 +3865,7 @@ mod tests {
             follow_up: None,
             run_date: None,
             papers: Default::default(),
+            answer_fields: Vec::new(),
         };
         state.store_run("abc123-0".into(), render_all(&report));
         assert!(dir.join("reports/abc123-0.json").exists());

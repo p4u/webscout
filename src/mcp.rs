@@ -1355,14 +1355,18 @@ fn simple_json(id: &str, shown: &Shown) -> Value {
         simple_footer(report),
         follow_up_hint(id)
     );
-    json!({
+    let mut v = json!({
         "request_id": id,
         "status": "finished",
         "outcome": report.outcome.as_str(),
         "cost_usd": report_cost(report),
         "elapsed_seconds": secs((report.stats.elapsed_secs * 1000.0).round() as u64),
         "text": text,
-    })
+    });
+    if report.mission.kind == crate::types::MissionKind::Answer {
+        v["answer_fields"] = json!(report.answer_fields);
+    }
+    v
 }
 
 /// A simple result: its `text` as the text block, the object as structured.
@@ -1401,6 +1405,9 @@ fn full_json(job: &Job, shown: &Shown) -> Value {
     }
     if let Some(f) = &report.follow_up {
         v["follow_up"] = json!(f);
+    }
+    if !report.answer_fields.is_empty() {
+        v["answer_fields"] = json!(report.answer_fields);
     }
     v["next"] = json!(format!(
         "To ask a follow-up about this result, call search with follow_up_of: \"{}\".",
@@ -1621,6 +1628,7 @@ mod tests {
             follow_up: None,
             run_date: None,
             papers: Default::default(),
+            answer_fields: Vec::new(),
         };
         app.store_run("p1".into(), render_all(&r));
         let e = launch_error(&app, json!({"query": "since when?", "follow_up_of": "p1"}));
@@ -1658,6 +1666,7 @@ mod tests {
             follow_up: None,
             run_date: None,
             papers: Default::default(),
+            answer_fields: Vec::new(),
         };
         r.stats.jev_cost_usd = 0.0089;
         r.stats.elapsed_secs = 34.2;
@@ -1676,6 +1685,10 @@ mod tests {
             assert!(sc.get(k).is_some(), "{k} missing: {sc}");
         }
         assert_eq!(sc["cost_usd"], json!(0.0189));
+        assert!(
+            sc["answer_fields"].is_array(),
+            "an answer run carries its fields"
+        );
         assert_eq!(sc["outcome"], "partial");
         let text = sc["text"].as_str().unwrap();
         assert_eq!(out["content"][0]["text"].as_str().unwrap(), text);

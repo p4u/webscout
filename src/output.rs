@@ -120,6 +120,9 @@ fn provenance_extra_cols(report: &ScoutReport, cols: &[String]) -> Vec<String> {
 }
 
 fn render_csv(report: &ScoutReport) -> Result<String> {
+    if report.mission.kind == MissionKind::Answer {
+        return answer_csv(report);
+    }
     let cols = columns(report);
     let extra_prov = provenance_extra_cols(report, &cols);
 
@@ -150,6 +153,31 @@ fn render_csv(report: &ScoutReport) -> Result<String> {
             row.push(url.to_string());
         }
         wtr.write_record(&row)?;
+    }
+    Ok(String::from_utf8(wtr.into_inner()?)?)
+}
+
+/// An answer run as one row per requested field.
+fn answer_csv(report: &ScoutReport) -> Result<String> {
+    let mut wtr = csv::Writer::from_writer(vec![]);
+    wtr.write_record([
+        "field",
+        "value",
+        "status",
+        "estimated",
+        "source_url",
+        "support",
+    ])?;
+    for f in &report.answer_fields {
+        let status = serde_json::to_value(f.status)?;
+        wtr.write_record([
+            f.field.as_str(),
+            f.value.as_deref().unwrap_or(""),
+            status.as_str().unwrap_or(""),
+            if f.estimated { "true" } else { "false" },
+            f.source_url.as_deref().unwrap_or(""),
+            &f.support.map(|s| format!("{s:.2}")).unwrap_or_default(),
+        ])?;
     }
     Ok(String::from_utf8(wtr.into_inner()?)?)
 }
@@ -570,6 +598,7 @@ mod tests {
             follow_up: None,
             run_date: None,
             papers: Default::default(),
+            answer_fields: Vec::new(),
         }
     }
 
@@ -584,6 +613,31 @@ mod tests {
             },
         );
         r
+    }
+
+    #[test]
+    fn an_answer_csv_has_one_row_per_field() {
+        let mut r = sample();
+        r.mission.kind = MissionKind::Answer;
+        r.answer_fields = vec![crate::types::AnswerField {
+            field: "official_website".into(),
+            value: Some("https://ceesg.gal/".into()),
+            status: crate::types::FieldStatus::Found,
+            estimated: false,
+            source_url: Some("https://ceesg.gal/".into()),
+            sources: vec![1],
+            support: Some(0.93),
+        }];
+        let out = render(&r, Format::Csv).unwrap();
+        let mut lines = out.lines();
+        assert_eq!(
+            lines.next(),
+            Some("field,value,status,estimated,source_url,support")
+        );
+        assert_eq!(
+            lines.next(),
+            Some("official_website,https://ceesg.gal/,found,false,https://ceesg.gal/,0.93")
+        );
     }
 
     #[test]

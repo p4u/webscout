@@ -286,6 +286,36 @@ impl Answers {
     }
 }
 
+#[cfg(test)]
+impl Answers {
+    /// Answers shaped as Jev returns them, for tests of the code reading
+    /// them: nouls by id, and choices by id with all probability on the pick.
+    pub fn fixture(nouls: &[(&str, f64)], choices: &[(&str, &str)]) -> Self {
+        let mut m = HashMap::new();
+        for (id, p) in nouls {
+            m.insert(
+                id.to_string(),
+                Answer {
+                    noul: *p,
+                    ..Default::default()
+                },
+            );
+        }
+        for (id, c) in choices {
+            m.insert(
+                id.to_string(),
+                Answer {
+                    choice: c.to_string(),
+                    confidence: 1.0,
+                    probabilities: HashMap::from([(c.to_string(), 1.0)]),
+                    ..Default::default()
+                },
+            );
+        }
+        Self(m)
+    }
+}
+
 #[derive(Debug)]
 struct Counters {
     requests: AtomicUsize,
