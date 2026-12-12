@@ -710,6 +710,12 @@ async fn run(cli: Cli) -> Result<i32> {
     // Fail before a single token is spent: a mistyped `--url` that silently
     // dropped would answer a slightly different question than the one asked.
     let seed_urls = Scout::validate_seed_urls(&cli.url)?;
+    // Its own cache handle over the same directory: OpenAlex responses.
+    let scholar = scholar::Scholar::new(
+        creds.openalex_key.clone(),
+        tune.search_cache
+            .then(|| SearchCache::discover(tune.search_cache_ttl)),
+    );
     let scout = Scout {
         auto: !cli.no_auto,
         follow: !cli.no_follow,
@@ -731,6 +737,7 @@ async fn run(cli: Cli) -> Result<i32> {
         seed_urls,
         seen_lines: Default::default(),
         thread: None,
+        scholar,
     };
     let report = scout.run(&query).await?;
     scout.fetcher.log_search_cache_summary();

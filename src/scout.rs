@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use crate::browser::{Fetcher, chunk};
 use crate::candidates as cands;
-use crate::config::Tunables;
+use crate::config::{AcademicMode, Tunables};
 use crate::llm::{Ask, Llm, truncate};
 use crate::types::*;
 use crate::typesafe::{Answers, Jev, choice, entity_binding, noul, score};
@@ -4759,6 +4759,280 @@ earlier search, one row per item. Cite them for what the table says; for where a
 published, name the page on the row's `source:`. Never give an entry's own address as the \
 answer to anything. A row whose status is not `complete` is unverified: report it as such.";
 
+// --------------------------------------------------------------- academic --
+
+/// What a reparse keeps from the first parse. Its schema asks neither for
+/// the entity type nor for `time_sensitive` (triggered by a faithfulness,
+/// constraint or anchor complaint, never a date one), and `academic` is Jev's.
+fn carried_from_first_parse(mut new: Mission, prev: &Mission) -> Mission {
+    new.entity_type = prev.entity_type.clone();
+    new.time_sensitive = prev.time_sensitive;
+    new.academic = prev.academic;
+    new
+}
+
+/// At or above this, Jev's `academic` noul switches academic mode on.
+const ACADEMIC_FLOOR: f64 = 0.7;
+
+/// Planner domains Jev admits into the source policy at or above this.
+const DOMAIN_ADMIT_FLOOR: f64 = 0.5;
+
+/// The parse-audit noul that decides academic mode under `auto`.
+fn academic_question() -> Value {
+    noul(
+        "Is `request` asking about scholarly literature — papers, studies, trials, preprints, \
+         citations, the state of the art of a research topic, or whether a scientific or \
+         technical concept is known in the literature?",
+        "It asks about scholarly literature: what papers or studies report, which papers exist \
+         on a topic, a paper's results or status, or whether a concept appears in the literature.",
+        "It asks about something else: organisations, products, people, events, prices, \
+         contacts, or general facts not about the literature.",
+    )
+}
+
+/// `on`/`off` decide; under `auto` the noul does, and a failed or insane
+/// answer is `false`: the open web is the safe side.
+fn academic_decision(mode: AcademicMode, noul: Option<f64>) -> bool {
+    match mode {
+        AcademicMode::On => true,
+        AcademicMode::Off => false,
+        AcademicMode::Auto => noul.is_some_and(|p| p >= ACADEMIC_FLOOR),
+    }
+}
+
+/// What an academic run searches with: the source policy's domains (core
+/// list plus admitted planner domains), a confirmed date floor, and the
+/// OpenAlex discovery query Jev picked.
+#[derive(Debug, Clone, Default)]
+struct ScholarlyPlan {
+    domains: Vec<String>,
+    after_date: Option<String>,
+    openalex_queries: Vec<String>,
+    openalex_pick: usize,
+}
+
+impl ScholarlyPlan {
+    fn source_policy(&self) -> crate::browser::SourcePolicy {
+        crate::browser::SourcePolicy {
+            include_domains: self.domains.clone(),
+            after_date: self.after_date.clone(),
+        }
+    }
+}
+
+/// The planner's scholarly plan, as asked for.
+#[derive(Debug, Default, Deserialize)]
+struct PlannerScholarly {
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    after_date: Option<String>,
+    #[serde(default)]
+    openalex_search: String,
+}
+
+/// Code-built OpenAlex keyword candidates: anchors with the topic, the topic
+/// alone, the planner's search anchored. Duplicates and empties dropped.
+fn openalex_candidates(m: &Mission, planner: &str) -> Vec<String> {
+    let topic = m.topic.trim();
+    let anchors = m.anchors.join(" ");
+    let with_anchors = if anchor_present(topic, &m.anchors) {
+        topic.to_string()
+    } else {
+        format!("{anchors} {topic}")
+    };
+    let mut out: Vec<String> = Vec::new();
+    for c in [
+        with_anchors,
+        topic.to_string(),
+        ensure_anchor(planner.trim(), &m.anchors),
+    ] {
+        let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !c.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&c)) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Planner domains whose admission noul reached the floor; a failed ask
+/// (`None`) admits nothing.
+fn admitted_domains(domains: &[String], verdicts: &[Option<f64>]) -> Vec<String> {
+    domains
+        .iter()
+        .zip(verdicts)
+        .filter(|(_, v)| v.is_some_and(|p| p >= DOMAIN_ADMIT_FLOOR))
+        .map(|(d, _)| d.clone())
+        .collect()
+}
+
+/// The scholarly plan prompt: the request and today's date, no page text.
+fn scholarly_plan_prompt(request: &str, today: &str, list: bool) -> String {
+    let domains = if list {
+        "domains: an empty list."
+    } else {
+        "domains: up to 20 hostnames of publishers, journals, proceedings, preprint servers, \
+         societies or bibliographic indexes where papers answering this request are published \
+         (for example a field's main journals); hostnames only, no paths."
+    };
+    format!(
+        "Today's date is {today}.\n\n\
+         A researcher asks: {request}\n\n\
+         Plan where to search the scholarly literature for it. Return:\n\
+         - {domains}\n\
+         - after_date: the first day a qualifying source may be published, as YYYY-MM-DD, only \
+         when the request limits the sources by date, else null. \"after 2010\" and \"since 2011\" \
+         are 2011-01-01; \"from 2010\" and \"2010 onwards\" are 2010-01-01; \"the last five \
+         years\" is today minus five years. A year that describes the subject (a 2016 paper the \
+         request names) is no date limit.\n\
+         - openalex_search: a short keyword query (3 to 8 words) for a scholarly index that \
+         finds the papers this request is about: their subject and the names that identify them, \
+         no instruction words."
+    )
+}
+
+impl Scout {
+    /// One planner call and one Jev request settle what an academic run
+    /// searches: Jev admits planner domains, confirms the date floor and picks
+    /// the OpenAlex query. Without the planner (simple, `--no-plan`) the core
+    /// list alone, no date, and the first code-built query.
+    async fn scholarly_plan(&self, mission: &Mission, use_planner: bool) -> ScholarlyPlan {
+        let list = mission.is_harvest();
+        let mut raw = PlannerScholarly::default();
+        if use_planner {
+            let schema = json!({
+                "type": "object",
+                "properties": {
+                    "domains": {"type": "array", "items": {"type": "string"}},
+                    "after_date": {"type": ["string", "null"]},
+                    "openalex_search": {"type": "string"}
+                },
+                "required": ["domains", "after_date", "openalex_search"],
+                "additionalProperties": false
+            });
+            let prompt = scholarly_plan_prompt(&mission.query, &self.today, list);
+            match self
+                .timed(
+                    "1d scholarly plan (LLM)",
+                    self.planner.structured_ask::<PlannerScholarly>(
+                        Ask::structured(prompt, schema)
+                            .timeout(SMALL_CALL_TIMEOUT)
+                            .thinking(false),
+                    ),
+                )
+                .await
+            {
+                Ok(p) => raw = p,
+                Err(e) => tracing::warn!(error = %e, "scholarly plan failed; core list only"),
+            }
+        }
+        // Lists send no source policy, so their domains are never asked.
+        let domains = if list {
+            Vec::new()
+        } else {
+            crate::scholar::planner_domains(&raw.domains)
+        };
+        let date = raw
+            .after_date
+            .as_deref()
+            .and_then(|d| crate::scholar::normalize_after_date(d, &self.today));
+        let candidates = openalex_candidates(mission, &raw.openalex_search);
+
+        let mut qs: Vec<(String, Value)> = Vec::new();
+        for (i, _) in domains.iter().enumerate() {
+            qs.push((
+                format!("d{i}"),
+                noul(
+                    &format!(
+                        "Is `domains.d{i}` a site that publishes, hosts or indexes scholarly \
+                         literature — a publisher, journal, proceedings, preprint server, \
+                         society or bibliographic index?"
+                    ),
+                    "It is such a site.",
+                    "It is a news site, blog, company, forum, encyclopedia or anything else.",
+                ),
+            ));
+        }
+        if date.is_some() {
+            qs.push((
+                "after".into(),
+                noul(
+                    "Does `request` restrict the sources to those published on or after \
+                     `after_date`, counting from `today` where the request is relative?",
+                    "The request limits sources to that date or later, and `after_date` is \
+                     the first day it allows.",
+                    "The request sets no such limit, or `after_date` is the wrong day.",
+                ),
+            ));
+        }
+        let ids: Vec<String> = (0..candidates.len()).map(|i| format!("c{i}")).collect();
+        if use_planner && candidates.len() >= 2 {
+            let options: Vec<(&str, &str)> = ids
+                .iter()
+                .zip(candidates.iter())
+                .map(|(id, c)| (id.as_str(), c.as_str()))
+                .collect();
+            qs.push((
+                "oa".into(),
+                choice(
+                    "Which candidate in `openalex_candidates` is the best keyword query for a \
+                     scholarly index (titles, abstracts, full text) so its results are the \
+                     papers `request` is about? Prefer the subject and the names that \
+                     identify it, without instruction words.",
+                    &options,
+                ),
+            ));
+        }
+        let mut plan = ScholarlyPlan {
+            domains: crate::scholar::policy_domains(&[]),
+            after_date: None,
+            openalex_queries: candidates.clone(),
+            openalex_pick: 0,
+        };
+        if qs.is_empty() {
+            return plan;
+        }
+        let state = json!({
+            "request": mission.query,
+            "today": self.today,
+            "after_date": date,
+            "domains": domains.iter().enumerate()
+                .map(|(i, d)| (format!("d{i}"), Value::String(d.clone())))
+                .collect::<serde_json::Map<String, Value>>(),
+            "openalex_candidates": ids.iter().zip(candidates.iter())
+                .map(|(id, c)| (id.clone(), Value::String(c.clone())))
+                .collect::<serde_json::Map<String, Value>>(),
+        });
+        let answers = self
+            .timed(
+                "1e scholarly plan (Jev)",
+                self.jev.ask(state, crate::typesafe::questions(qs)),
+            )
+            .await;
+        let a = match answers {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!(error = %e, "scholarly plan ask failed; core list only, no date");
+                return plan;
+            }
+        };
+        let sane = |id: &str| a.is_sane(id).then(|| a.noul(id));
+        let verdicts: Vec<Option<f64>> =
+            (0..domains.len()).map(|i| sane(&format!("d{i}"))).collect();
+        plan.domains = crate::scholar::policy_domains(&admitted_domains(&domains, &verdicts));
+        plan.after_date = crate::scholar::confirmed_after_date(date, sane("after"));
+        plan.openalex_pick = ids.iter().position(|id| *id == a.choice("oa")).unwrap_or(0);
+        tracing::info!(
+            domains = plan.domains.len(),
+            admitted = plan.domains.len() - crate::scholar::ACADEMIC_CORE_DOMAINS.len(),
+            after_date = ?plan.after_date,
+            openalex = ?plan.openalex_queries.get(plan.openalex_pick),
+            "scholarly plan settled"
+        );
+        plan
+    }
+}
+
 pub struct Scout {
     /// Let the model steer depth and stopping. See `direct`.
     pub auto: bool,
@@ -4812,6 +5086,9 @@ pub struct Scout {
     /// The thread this run follows up (`follow_up_of`); `None` for a
     /// standalone run, and always for the CLI, which keeps no run store.
     pub thread: Option<crate::thread::ThreadContext>,
+    /// Academic mode's OpenAlex/Crossref/arXiv clients, budget and metadata
+    /// cache; called on academic runs only.
+    pub scholar: crate::scholar::Scholar,
 }
 
 impl Scout {
@@ -4962,6 +5239,15 @@ impl Scout {
         }
 
         let mut mission = mission;
+        report.stats.academic = mission.academic;
+        if mission.academic {
+            let t = self.t();
+            self.scholar.budget.set_cap(if mission.is_harvest() {
+                t.openalex_searches_list
+            } else {
+                t.openalex_searches_answer
+            });
+        }
         if mission.is_harvest() {
             // Which constraints a listing page would state per item, and what
             // such a list is named, are judgments, not token rules — one
@@ -5057,6 +5343,16 @@ impl Scout {
         report.stats.planner_completion_tokens = planner.completion_tokens;
         report.stats.planner_reasoning_tokens = planner.reasoning_tokens;
         report.stats.planner_cost_usd = planner.cost_usd;
+        report.stats.openalex_searches = self.scholar.budget.searches();
+        report.stats.openalex_usd = self.scholar.budget.usd();
+        report.stats.openalex_throttled = self.scholar.budget.throttled();
+        if report.stats.openalex_throttled {
+            report.notes.push(
+                "OpenAlex throttled this run (HTTP 429); it continued without the literature \
+                 index from then on."
+                    .into(),
+            );
+        }
         report.stats.elapsed_secs = started.elapsed().as_secs_f64();
         report.stats.stage_ms = self.timings.snapshot();
 
@@ -5623,13 +5919,20 @@ impl Scout {
             wants_retracted: false,
         };
 
-        // Jev audits the parse rather than trusting it.
+        // Jev audits the parse rather than trusting it, and decides academic
+        // mode under `auto` in the same request.
+        let academic_mode = self.t().academic;
+        let academic_q: Vec<(String, Value)> = if academic_mode == AcademicMode::Auto {
+            vec![("academic".into(), academic_question())]
+        } else {
+            Vec::new()
+        };
         let answers = self
             .timed(
                 "1b audit parse (Jev)",
                 self.jev.ask(
                 json!({"request": query, "interpretation": &mission}),
-                crate::typesafe::questions(vec![
+                crate::typesafe::questions(academic_q.into_iter().chain(vec![
                     (
                         "faithful".into(),
                         noul(
@@ -5667,11 +5970,19 @@ impl Scout {
                             "A name from the request that defines the set is missing from `anchors`.",
                         ),
                     ),
-                ]),
+                ]).collect()),
             ))
             .await;
 
         let mut mission = mission;
+        // Set before any reparse, which copies it.
+        mission.academic = academic_decision(
+            academic_mode,
+            answers
+                .as_ref()
+                .ok()
+                .and_then(|a| a.is_sane("academic").then(|| a.noul("academic"))),
+        );
         if let Ok(a) = answers {
             let faithful = a.noul("faithful");
             let constraints_complete = a.noul_or("constraints_complete", 1.0);
@@ -6029,18 +6340,13 @@ impl Scout {
             entity_field,
             anchors,
             scope: parsed.scope,
-            // reparse_mission's schema does not ask for entity_type; keep
-            // whatever the first parse discovered.
-            entity_type: prev.entity_type.clone(),
-            // Nor for time_sensitive. The reparse is triggered by a faithfulness,
-            // constraint or anchor complaint — never by a date one — so re-asking
-            // would only give the model a second chance to get it wrong.
-            time_sensitive: prev.time_sensitive,
-            // Jev's verdict on the first parse; a reparse never re-asks it.
-            academic: prev.academic,
+            entity_type: String::new(),
+            time_sensitive: false,
+            academic: false,
             paper_list: false,
             wants_retracted: false,
         };
+        let new_mission = carried_from_first_parse(new_mission, prev);
         let a = self
             .jev
             .ask(
@@ -8863,6 +9169,27 @@ impl Scout {
         } else {
             answer_round_ceiling(self.t().max_rounds, self.t().auto_rounds)
         };
+
+        // Academic: the source policy is in place before the first search.
+        let _scholarly: Option<ScholarlyPlan> =
+            if mission.academic && !skip_search && self.seed_urls.is_empty() {
+                let plan = self
+                    .scholarly_plan(mission, !mission.simple && self.t().research_plan)
+                    .await;
+                self.fetcher.set_short_retry(true);
+                if self.fetcher.lanes.iter().any(|l| l.id == "parallel") {
+                    self.fetcher.set_policy(Some(plan.source_policy()));
+                } else {
+                    report.notes.push(
+                        "Academic mode searched the open web: the search engine in use cannot be \
+                     restricted to scholarly sources."
+                            .into(),
+                    );
+                }
+                Some(plan)
+            } else {
+                None
+            };
 
         for round in 1..=ceiling {
             report.stats.rounds = round;
@@ -20421,5 +20748,104 @@ mod tests {
         assert!(block.contains("Q: Who is the DG?\nA: José López-Tafall."));
         assert!(block.contains("END OF EARLIER CONVERSATION"));
         assert!(conversation_block(&[]).is_empty());
+    }
+
+    // ------------------------------------------------------------ academic --
+
+    #[test]
+    fn academic_mode_is_jevs_call_under_auto_and_the_options_override_it() {
+        use crate::config::AcademicMode::*;
+        assert!(academic_decision(On, None));
+        assert!(academic_decision(On, Some(0.0)));
+        assert!(!academic_decision(Off, Some(1.0)));
+        assert!(academic_decision(Auto, Some(0.7)));
+        assert!(academic_decision(Auto, Some(0.93)));
+        assert!(!academic_decision(Auto, Some(0.69)));
+        assert!(
+            !academic_decision(Auto, None),
+            "a failed ask is the open web"
+        );
+        let q = academic_question().to_string();
+        assert!(q.contains("scholarly literature"), "{q}");
+    }
+
+    #[test]
+    fn a_reparse_keeps_the_first_parses_academic_flag() {
+        let prev = Mission {
+            academic: true,
+            time_sensitive: true,
+            entity_type: "papers".into(),
+            ..Default::default()
+        };
+        let new = carried_from_first_parse(Mission::default(), &prev);
+        assert!(new.academic && new.time_sensitive);
+        assert_eq!(new.entity_type, "papers");
+        let off = carried_from_first_parse(Mission::default(), &Mission::default());
+        assert!(!off.academic);
+    }
+
+    #[test]
+    fn openalex_candidates_are_code_built_and_anchored() {
+        let m = Mission {
+            topic: "masked shares in secret sharing".into(),
+            anchors: vec!["Shamir".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            openalex_candidates(&m, "masked secret shares"),
+            [
+                "Shamir masked shares in secret sharing",
+                "masked shares in secret sharing",
+                "masked secret shares Shamir",
+            ]
+        );
+        // An empty planner query and repeated candidates collapse.
+        let plain = Mission {
+            topic: "difference-in-differences staggered adoption".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            openalex_candidates(&plain, " "),
+            ["difference-in-differences staggered adoption"]
+        );
+    }
+
+    #[test]
+    fn only_domains_jev_admits_join_the_core_list() {
+        let d: Vec<String> = ["econometricsociety.org", "medium.com", "aeaweb.org"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            admitted_domains(&d, &[Some(0.92), Some(0.1), Some(0.5)]),
+            ["econometricsociety.org", "aeaweb.org"]
+        );
+        assert!(admitted_domains(&d, &[None, None, None]).is_empty());
+        let plan = ScholarlyPlan {
+            domains: crate::scholar::policy_domains(&admitted_domains(
+                &d,
+                &[None, Some(0.9), None],
+            )),
+            after_date: Some("2018-01-01".into()),
+            ..Default::default()
+        };
+        let p = plan.source_policy();
+        assert!(p.include_domains.contains(&"arxiv.org".to_string()));
+        assert!(p.include_domains.contains(&"medium.com".to_string()));
+        assert_eq!(p.after_date.as_deref(), Some("2018-01-01"));
+    }
+
+    #[test]
+    fn the_scholarly_plan_prompt_carries_today_and_the_date_boundaries() {
+        let p = scholarly_plan_prompt("papers on X, only after 2010", "2026-12-12", false);
+        assert!(p.contains("Today's date is 2026-12-12."));
+        assert!(
+            p.contains("\"after 2010\" and \"since 2011\" are 2011-01-01"),
+            "{p}"
+        );
+        assert!(p.contains("\"from 2010\" and \"2010 onwards\" are 2010-01-01"));
+        assert!(p.contains("hostnames only"));
+        let list = scholarly_plan_prompt("x", "2026-12-12", true);
+        assert!(list.contains("domains: an empty list."));
     }
 }

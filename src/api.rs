@@ -1475,6 +1475,11 @@ impl AppState {
         let fetcher = Fetcher::new(backend, Duration::from_secs(20))?
             .with_lanes(lanes)
             .with_search_cache(search_cache);
+        let scholar = crate::scholar::Scholar::new(
+            self.creds.openalex_key.clone(),
+            tune.search_cache
+                .then(|| SearchCache::discover(tune.search_cache_ttl)),
+        );
 
         Ok(Scout {
             auto: opts.auto,
@@ -1494,6 +1499,7 @@ impl AppState {
             seed_urls: Vec::new(),
             seen_lines: Default::default(),
             thread: None,
+            scholar,
         }
         .with_progress(tx))
     }
