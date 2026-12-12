@@ -1,6 +1,6 @@
 ---
 name: webscout
-description: How to research the web with the webscout MCP server (tools search, start_search, get_search_result and friends), which returns verified answers with sources and verified lists of organisations, people or products. Use this skill whenever webscout tools are available and the task needs anything from the web — a fact, a current officeholder, a date, an organisation profile or contact details, a comparison, checking a claim, or building a list of companies, associations, projects or leads with their websites and emails — even if the user does not say "webscout" or "search". Prefer it over generic web search or page fetching for anything that must be correct and cited.
+description: How to research the web with the webscout MCP server (tools search, start_search, get_search_result and friends), which returns verified answers with sources and verified lists of organisations, people or products. Use this skill whenever webscout tools are available and the task needs anything from the web — a fact, a current officeholder, a date, an organisation profile or contact details, a comparison, checking a claim, finding what the research literature says (a paper's result, the papers on a topic, whether a concept is known), or building a list of companies, associations, projects or leads with their websites and emails — even if the user does not say "webscout" or "search". Prefer it over generic web search or page fetching for anything that must be correct and cited.
 ---
 
 # Using webscout
@@ -67,6 +67,54 @@ For a **list**, each row carries a **status**: `complete` (every requested field
 
 To hand the user a file, use `format`: `csv` (a spreadsheet, with a source column per field), `markdown`, `json` (everything, including every passage read — large) or `jsonl`. Exports are never cut by `limit`. For reading the result yourself, use `detail` instead.
 
+## Follow-up questions
+
+Any finished search, an answer or a list, can be followed up. Call `search` (or `start_search`) with the new
+question and `follow_up_of` set to the `request_id` of the finished result:
+
+    search({"query": "and since when?", "follow_up_of": "<request_id>"})
+
+The question is read in the context of the earlier ones, so it can be short: "and since when?", "which of these are
+in Zaragoza?", "what is the email of the third one?". The sources already read are reused, so a follow-up is often
+answered without a new web search, faster and cheaper than a fresh one. The notes say so ("Answered from the sources
+of the earlier search").
+
+- Follow-ups chain: pass the `request_id` of the latest result. A conversation holds up to 20 searches.
+- A question about an earlier list ("which of these…") is answered from that list's rows. A request for new items or
+  new fields ("now find their phone numbers") runs as a new list.
+- A list too long to read whole is answered `partial`, and the notes give the coverage ("rows covering 40 of 120
+  records"). Do not conclude that an item is absent from the list.
+- The earlier search must be finished and still known to the server. If it is unknown, still running, failed or
+  cancelled, the call returns an error that says which: start a new search with the full question instead.
+- For an unrelated question, do not set `follow_up_of`: start a new search.
+
+## Scholarly questions (academic mode)
+
+Questions about the research literature are detected by the server and handled in academic mode: a paper's result
+("What BLEU scores did 'Attention Is All You Need' report?"), a list of papers ("the relevant papers for a state of
+the art on X, only after 2017"), a retraction check, or whether a concept is known ("Is the concept "Shamir masked
+shares" known in the cryptography literature?"). You do not need to switch it on. Set `academic: "on"` to force it for
+a question the server did not recognise as scholarly, or `academic: "off"` to search the open web instead.
+
+What changes in the result:
+
+- **Sources are papers where possible**, read past the abstract. With `detail: "full"`, each source carries `paper`
+  (title, authors, year, venue, DOI or arXiv id, citation count, kind, retraction status, label) and `origin`.
+- **Labels to pass on**: `preprint` (no published version on record), `preprint copy of a paper published in …`,
+  `abstract only` / `excerpts only` (the paper's body was not read, so the answer rests on less), `retracted`,
+  `retraction status unknown`.
+- **Retractions**: a retracted source stays visible, labelled. A sentence that rests only on retracted sources is
+  marked `[unsupported]`. An answer citing a paper whose retraction status could not be checked is `partial`, and the
+  notes name the paper.
+- **A phrase in double quotes** is counted: how many indexed works and how many pages read contain it exactly. A count
+  of zero is a real answer ("the term is not attested"). The answer will not define a term nobody uses. Quote the term
+  you are asking about, and nothing else.
+- **A list of papers** has the columns `title, authors, year, venue, link, citations, preprint`, filled from the
+  bibliographic record, plus anything else you ask for. A year limit ("after 2010") is checked per paper, and papers
+  judged off the topic are left out. Retracted papers are left out unless you ask for them. Row statuses include
+  `not found in OpenAlex` (not a verified paper: do not present it as one), `topic unverified`, `retraction status
+  unknown` and `retracted`. Complete rows come first, most cited first.
+
 ## Options
 
 `search` and `start_search` take a few options directly. Leave them at their defaults unless you have a reason:
@@ -75,6 +123,7 @@ To hand the user a file, use `format`: `csv` (a spreadsheet, with a source colum
 |---|---|---|
 | `preset` | `quick`, `standard` (default), `thorough` | `quick` for a simple, stable fact when speed matters; `thorough` reads more pages per round, for hard questions or sparse topics — it costs more and is not reliably better, so try `standard` first. |
 | `max_rounds` | `auto` (default) or 1–200 | `auto` stops by itself when the answer is complete or progress levels off. Give a number to allow exactly up to that many rounds — e.g. to push a `truncated` list further. |
+| `academic` | `auto` (default), `on`, `off` | `auto` detects scholarly questions. `on` forces scholarly sources (it never falls back to the open web, so an off-topic question comes back empty). `off` searches the open web even for a paper question. |
 | `no_enrich` | true / false | For lists: skip looking up each item's missing details (email, website…) and keep only what list pages say. Much faster, much less complete. |
 | `no_follow` | true / false | For lists: do not open the links found on list pages. Faster, may find fewer items. |
 | `no_search_cache` | true / false | Ignore search results cached in the last few hours. Use it when something changed very recently. |
@@ -91,4 +140,8 @@ Each search costs real money on the server (language models plus verification ca
 - **Build a list, then profile**: a list search to find the candidates, then individual searches for the few rows that matter most.
 - **Long list while you keep working**: `start_search`, tell the user it is running, check `get_search_status` when they ask for progress, collect with `get_search_result` when done.
 - **Check a claim**: phrase it as a question ("Is info@example.org the official contact address of Example Org?"). A resolved "no" — the organisation's own contact page lists a different address — is a valid answer.
+- **Dig into a result**: ask one clear question, then follow up with `follow_up_of` ("and since when?", "what does
+  source 2 say about the budget?") instead of starting over.
+- **Literature check**: ask what a named paper reports, or for the papers on a topic with a year limit and a count.
+  Relay the labels (preprint, abstract only, retracted) with the facts.
 - **Relay honestly**: give the facts with their sources or citations, keep estimate labels, and say plainly what was not found. The user chose webscout because the answer is verified; do not blend in unverified guesses of your own.

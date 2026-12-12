@@ -1336,20 +1336,26 @@ capped per run (4 per answer, 20 per list); a 429 stops OpenAlex for the run.
 **Paper lists.** When Jev says each requested item is a publication, the fields become
 `title, authors, year, venue, link, citations, preprint` plus anything else asked, and
 those seven come from OpenAlex, never from web enrichment. OpenAlex works become
-candidate records with the mission's constraints checked per work on its record (the
-year bound on the resolved year); page records are resolved by link or exact title;
-two records of one work merge. Retracted papers are left out unless the request asks
-for them; unresolved rows say "not found in OpenAlex" and never count. Complete rows
+candidate records only after Jev reads each as on the requested topic (one noul per
+work on its title and abstract; off topic is left out and counted, a failed ask leaves
+the row "topic unverified"), with the mission's constraints checked per work in the
+same request (the year bound on the resolved year, today's date in the state); page
+records are resolved by link or exact title, and half the run's OpenAlex searches at
+most go to title lookups, the rest to OpenAlex paging; two records of one work merge.
+Retracted papers are left out unless the request asks for them; unresolved rows say
+"not found in OpenAlex" and never count. Complete rows
 come first, then by citations.
 
 **Concept questions.** A quoted phrase in the request is measured: how many OpenAlex
 works contain it, and how many pages read. The count is one screened evidence passage;
-zero is a resolved negative, and the writer may not define a term nobody uses.
+zero is a resolved negative, and the writer may not define a term nobody uses. When the
+screen reads the count as no help (the quoted phrase is a paper title), nothing is said
+about it; only a check that could not run caps the answer at `partial`.
 
 **Output.** `papers` (per source url) in the JSON report; `paper` and `origin` on each
 source in the API result and MCP `full`; markdown and terminal source lines end in
 "· year · venue · label". Stats: `academic`, `papers_resolved`, `papers_unresolved`,
-`papers_mismatched`, `retracted_excluded`, `retraction_unchecked`,
+`papers_mismatched`, `retracted_excluded`, `off_topic_papers`, `retraction_unchecked`,
 `abstract_only_sources`, `openalex_searches`, `openalex_usd`, `openalex_throttled`.
 
 ## Follow-up questions

@@ -97,7 +97,10 @@ without waiting, for long searches you want to run in the background while doing
 To ask a follow-up about a finished result (\"and since when?\", \"which of these are in \
 Madrid?\"), call `search` with the new question and `follow_up_of` set to that result's \
 request_id: the question is read in the context of the earlier ones and their sources are \
-reused, so it is often answered without a new web search.";
+reused, so it is often answered without a new web search. Questions about research literature (a \
+paper's result, the papers on a topic, whether a concept is known) are detected and answered from \
+scholarly sources, each labelled where it applies (preprint, abstract only, retracted); set \
+`academic` to \"on\" or \"off\" only to override the detection.";
 
 // ------------------------------------------------------------------- state --
 
@@ -595,7 +598,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "search",
             "title": "Search the web (verified)",
-            "description": "Search the web and get a verified answer: webscout reads the pages it finds and returns only what it could check against them — a cited answer for a question, or a table for a list request. Use this for any web lookup. It waits about 10 s; a quick question may be answered in this call. Otherwise the response has status \"running\" and a request_id: call get_search_result with it, and call again straight away while the status is still \"running\" (each call waits about 10 s). Questions usually take 15 s to 2 min; lists can take many minutes. Do not start the same search again. To ask a follow-up about a finished result, pass its request_id as follow_up_of.",
+            "description": "Search the web and get a verified answer: webscout reads the pages it finds and returns only what it could check against them — a cited answer for a question, or a table for a list request. Use this for any web lookup. It waits about 10 s; a quick question may be answered in this call. Otherwise the response has status \"running\" and a request_id: call get_search_result with it, and call again straight away while the status is still \"running\" (each call waits about 10 s). Questions usually take 15 s to 2 min; lists can take many minutes. Do not start the same search again. To ask a follow-up about a finished result, pass its request_id as follow_up_of. Questions about research literature are detected and answered from scholarly sources (argument academic: auto, on, off).",
             "inputSchema": {
                 "type": "object",
                 "properties": search_props,
@@ -613,7 +616,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "start_search",
             "title": "Start a web search",
-            "description": "Like search, but returns a request_id immediately without waiting. Use it to run a long search (a big list) in the background while doing other work; read it later with get_search_result, which waits for the result. For an ordinary lookup, use search instead. follow_up_of continues an earlier finished search, as in search.",
+            "description": "Like search, but returns a request_id immediately without waiting. Use it to run a long search (a big list) in the background while doing other work; read it later with get_search_result, which waits for the result. For an ordinary lookup, use search instead. follow_up_of continues an earlier finished search, and academic (auto, on, off) overrides the scholarly-question detection, as in search.",
             "inputSchema": {
                 "type": "object",
                 "properties": start_props,
@@ -631,7 +634,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_search_result",
             "title": "Get a search result",
-            "description": "Return the result of a search started with search or start_search, waiting up to wait_seconds (default 10, max 15) for it to finish. If it is still running, returns status \"running\" with progress: call again with the same request_id — no need to sleep in between. detail=\"simple\" returns only the result text (the answer, or the table of items); detail=\"full\" adds sources with support scores, notes, pages ignored for prompt injection, tokens and cost, run statistics and structured records. format returns an export (markdown, json, csv, jsonl) verbatim instead.",
+            "description": "Return the result of a search started with search or start_search, waiting up to wait_seconds (default 10, max 15) for it to finish. If it is still running, returns status \"running\" with progress: call again with the same request_id — no need to sleep in between. detail=\"simple\" returns only the result text (the answer, or the table of items); detail=\"full\" adds sources with support scores (for scholarly questions also each source's paper: year, venue, citations, preprint and retraction labels), notes, pages ignored for prompt injection, tokens and cost, run statistics and structured records. format returns an export (markdown, json, csv, jsonl) verbatim instead.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1505,8 +1508,11 @@ mod tests {
             let p = &t["inputSchema"]["properties"]["follow_up_of"];
             assert_eq!(p["type"], "string", "{}", t["name"]);
             assert!(t["description"].as_str().unwrap().contains("follow_up_of"));
+            assert!(t["inputSchema"]["properties"].get("academic").is_some());
+            assert!(t["description"].as_str().unwrap().contains("academic"));
         }
         assert!(INSTRUCTIONS.contains("follow_up_of"));
+        assert!(INSTRUCTIONS.contains("academic"));
     }
 
     /// An app state whose credentials go nowhere and which has no obscura,
