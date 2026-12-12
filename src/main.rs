@@ -23,6 +23,7 @@ mod output;
 mod scout;
 mod search_cache;
 mod stats;
+mod thread;
 mod types;
 mod typesafe;
 
