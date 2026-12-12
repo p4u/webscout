@@ -533,6 +533,7 @@ mod tests {
             entity_binding: EntityBinding::Same,
             paper: None,
             topic_unverified: false,
+            relevance: None,
         }
     }
 

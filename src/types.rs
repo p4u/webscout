@@ -203,6 +203,11 @@ pub struct Mission {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wants_retracted: bool,
 
+    /// Paper lists, per constraint (Jev): it only restates what the papers
+    /// are about, so the per-work topic noul judges it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subject_constraints: Vec<bool>,
+
     /// Asks whether a term or concept is known in the literature (Jev, parse
     /// audit): only then does an academic answer run the term check.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -445,6 +450,21 @@ pub struct PaperMeta {
     /// The abstract, for the abstract fallback; never shown as metadata.
     #[serde(default, skip_serializing)]
     pub abstract_text: String,
+    /// Paper lists: a journal or proceedings location holds the published
+    /// version (true), only preprint servers and repositories hold the work
+    /// (false), or the record cannot say. A repository copy never publishes.
+    #[serde(skip)]
+    pub published: Option<bool>,
+    /// Paper lists: the published location's venue, else the preprint
+    /// server's; an institutional repository is never a venue.
+    #[serde(skip)]
+    pub list_venue: Option<String>,
+    /// The OpenAlex work type as given (`dataset`, `report`, …).
+    #[serde(skip)]
+    pub work_type: String,
+    /// Where OpenAlex sends a reader (`Work::link`), for a row without a DOI.
+    #[serde(skip)]
+    pub landing_url: Option<String>,
 }
 
 /// Where a specific field value was verified: the page it came from and how
@@ -527,6 +547,11 @@ pub struct Record {
     /// Kept, but never complete.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub topic_unverified: bool,
+
+    /// Paper lists: Jev's probability that the work is on the requested
+    /// topic, the list's first sort key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevance: Option<f64>,
 }
 
 /// What a passage establishes about one mission constraint for one record.

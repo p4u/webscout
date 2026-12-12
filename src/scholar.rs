@@ -49,6 +49,24 @@ authorships,primary_location,best_oa_location,locations,abstract_inverted_index"
 
 // ------------------------------------------------------------------ ids --
 
+/// OpenAlex source types that publish: their location is a venue.
+const VENUE_SOURCE_TYPES: &[&str] = &["journal", "conference", "book series", "ebook platform"];
+
+/// OpenAlex work types that are not a published paper whatever the location.
+const UNPUBLISHED_TYPES: &[&str] = &["preprint", "posted-content", "report", "dissertation"];
+
+/// OpenAlex work types that are no publication at all: never a list row.
+pub const NOT_PUBLICATIONS: &[&str] = &[
+    "dataset",
+    "paratext",
+    "erratum",
+    "peer-review",
+    "grant",
+    "supplementary-materials",
+    "libguides",
+    "retraction",
+];
+
 /// Paper identifiers a url carries in itself (no network).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PaperIds {
@@ -272,6 +290,94 @@ pub fn dedup_paper_hits(hits: Vec<Hit>) -> Vec<Hit> {
     out
 }
 
+/// An ACL Anthology paper's DOI url (`10.18653/v1/<id>`), which OpenAlex
+/// looks up for free; older ids have no such DOI and the lookup simply misses.
+pub fn acl_doi_url(url: &str) -> Option<String> {
+    static ACL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let u = url::Url::parse(url).ok()?;
+    let host = u
+        .host_str()?
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+    if host != "aclanthology.org" && host != "aclweb.org" {
+        return None;
+    }
+    let c = re(
+        r"^/(?:anthology/)?([A-Z]\d{2}-\d{4}|\d{4}\.[a-z0-9-]+\.\d+)(?:\.pdf)?/?$",
+        &ACL,
+    )
+    .captures(u.path())?;
+    Some(format!("https://doi.org/10.18653/v1/{}", &c[1]))
+}
+
+/// How a search hit on a paper list becomes a candidate work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaperRoute {
+    /// A free lookup by the paper id this url carries.
+    Id(String),
+    /// A billed exact-title search: a scholarly page whose url names no id.
+    Title,
+}
+
+/// A hit's route to a work: its id (arXiv url canonicalised, ACL ids as their
+/// DOI), else the title on a core scholarly host; `None` for any other page,
+/// whose text is never extracted on a paper list.
+pub fn paper_route(url: &str) -> Option<PaperRoute> {
+    if ids_from_url(url).any() {
+        return Some(PaperRoute::Id(
+            canonical_arxiv_url(url).unwrap_or_else(|| url.to_string()),
+        ));
+    }
+    if let Some(doi) = acl_doi_url(url) {
+        return Some(PaperRoute::Id(doi));
+    }
+    let host = host_of(url);
+    ACADEMIC_CORE_DOMAINS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+        .then_some(PaperRoute::Title)
+}
+
+/// A published version comes out at most a year before its preprint (online
+/// first) and within eight years after; anything else is a namesake.
+pub fn version_year_plausible(preprint: Option<u32>, published: Option<u64>) -> bool {
+    match (preprint, published) {
+        (Some(p), Some(y)) => y + 1 >= u64::from(p) && y <= u64::from(p) + 8,
+        _ => false,
+    }
+}
+
+/// Is a publication year outside the request's confirmed bounds? Unknown
+/// years and same-year edges are left to Jev's per-work check.
+pub fn outside_date_bounds(year: Option<u32>, after: Option<&str>, before: Option<&str>) -> bool {
+    let bound = |d: Option<&str>| d.and_then(|d| d.get(..4)?.parse::<u32>().ok());
+    let Some(y) = year else { return false };
+    bound(after).is_some_and(|a| y < a) || bound(before).is_some_and(|b| y > b)
+}
+
+/// The keys one paper is known by: OpenAlex id, DOI, arXiv id.
+pub fn work_keys(meta: &PaperMeta) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    keys.extend(meta.openalex_id.clone());
+    keys.extend(meta.doi.as_ref().map(|d| format!("doi:{d}")));
+    keys.extend(meta.arxiv_id.as_ref().map(|a| format!("arxiv:{a}")));
+    keys
+}
+
+/// Of two versions of one paper, is `a` the one to keep over `b`? The
+/// peer-reviewed version wins, then the more cited one.
+pub fn prefer_version(a: &PaperMeta, b: &PaperMeta) -> bool {
+    let reviewed = |m: &PaperMeta| {
+        m.published
+            .unwrap_or(m.kind != PaperKind::Preprint || m.peer_reviewed_version)
+    };
+    match (reviewed(a), reviewed(b)) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => a.cited_by.unwrap_or(0) >= b.cited_by.unwrap_or(0),
+    }
+}
+
 /// Is this url a paper by itself: a paper id in it, or a PDF?
 pub fn looks_like_paper(url: &str) -> bool {
     ids_from_url(url).any()
@@ -466,6 +572,9 @@ pub struct Location {
 pub struct SourceRef {
     #[serde(default)]
     pub display_name: Option<String>,
+    /// `journal`, `conference`, `repository`, `book series`, `ebook platform`.
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -492,6 +601,66 @@ impl Work {
 
     pub fn is_published(&self) -> bool {
         self.all_locations().any(|l| l.is_published == Some(true))
+    }
+
+    /// A paper list's publication status and venue: published only at a
+    /// journal or proceedings location, never by a repository copy (round 2
+    /// read GWTC-5.0 as published in a university portal, NBER papers as no preprint).
+    pub fn list_status(&self) -> (Option<bool>, Option<String>) {
+        let at_venue = |l: &&Location| {
+            l.source
+                .as_ref()
+                .and_then(|s| s.kind.as_deref())
+                .is_some_and(|t| VENUE_SOURCE_TYPES.contains(&t))
+        };
+        let name = |l: &Location| {
+            l.source
+                .as_ref()
+                .and_then(|s| s.display_name.as_deref())
+                .map(|v| clean_meta_text(v, 150))
+                .filter(|v| !v.is_empty())
+        };
+        let venue = self
+            .all_locations()
+            .filter(at_venue)
+            .find(|l| l.is_published == Some(true))
+            .or_else(|| self.all_locations().find(at_venue));
+        if let Some(l) = venue.filter(|l| l.is_published == Some(true)) {
+            return (Some(true), name(l));
+        }
+        let server = self
+            .all_locations()
+            .find(|l| {
+                l.landing_page_url
+                    .as_deref()
+                    .is_some_and(on_preprint_server)
+            })
+            .and_then(name);
+        let kind = self.kind.as_deref().unwrap_or_default();
+        let sourced: Vec<&Location> = self
+            .all_locations()
+            .filter(|l| l.source.as_ref().is_some_and(|s| s.kind.is_some()))
+            .collect();
+        let only_copies = !sourced.is_empty()
+            && sourced
+                .iter()
+                .all(|l| l.source.as_ref().and_then(|s| s.kind.as_deref()) == Some("repository"));
+        let unpublished = UNPUBLISHED_TYPES.contains(&kind) || only_copies;
+        // A working paper's series (NBER) names where it appeared; another
+        // repository is only a copy.
+        let fallback = || {
+            self.primary_location
+                .as_ref()
+                .filter(|_| !unpublished || kind == "report")
+                .and_then(name)
+        };
+        // An unpublished work's journal location is a pointer, not its venue.
+        let venue_name = if unpublished {
+            server.or_else(fallback)
+        } else {
+            venue.and_then(name).or(server).or_else(fallback)
+        };
+        (unpublished.then_some(false), venue_name)
     }
 
     /// The bare `W…` id.
@@ -565,6 +734,7 @@ pub fn kind_of(openalex_type: &str) -> PaperKind {
 /// A work's metadata, cut and validated; ids and numbers that do not parse
 /// are dropped. Retraction is left to `retraction_status`.
 pub fn work_meta(w: &Work) -> PaperMeta {
+    let (published, list_venue) = w.list_status();
     let names: Vec<String> = w
         .authorships
         .iter()
@@ -626,6 +796,10 @@ pub fn work_meta(w: &Work) -> PaperMeta {
         retraction: None,
         label: String::new(),
         abstract_text: clean_meta_text(&w.abstract_text(), 6_000),
+        published,
+        list_venue,
+        work_type: w.kind.clone().unwrap_or_default(),
+        landing_url: w.link(),
     }
 }
 
@@ -796,6 +970,8 @@ pub fn parse_arxiv_atom(xml: &str) -> Option<PaperMeta> {
         authors: names.into_iter().take(3).collect(),
         year,
         peer_reviewed_version: journal.is_some() || doi.is_some(),
+        published: Some(journal.is_some()),
+        list_venue: journal.clone().or_else(|| Some("arXiv".into())),
         venue: journal,
         doi,
         arxiv_id: Some(id),
@@ -920,6 +1096,42 @@ pub fn normalize_after_date(raw: &str, today: &str) -> Option<String> {
     }
     let date = format!("{y:04}-{m:02}-{d:02}");
     (date.as_str() <= today).then_some(date)
+}
+
+/// The planner's `before_date` (a list's last allowed publication day) as
+/// `YYYY-MM-DD`; a bare year is its last day.
+pub fn normalize_before_date(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.len() == 4 && raw.chars().all(|c| c.is_ascii_digit()) {
+        return normalize_after_date(&format!("{raw}-12-31"), "9999-12-31");
+    }
+    normalize_after_date(raw, "9999-12-31")
+}
+
+/// OpenAlex work types a paper list may be filtered to, as the API names them.
+pub const LIST_WORK_TYPES: &[&str] = &[
+    "article",
+    "review",
+    "preprint",
+    "conference-paper",
+    "book-chapter",
+];
+
+/// The planner's publication types that OpenAlex filters by, deduplicated.
+pub fn list_work_types(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in raw {
+        let t = t.trim().to_ascii_lowercase().replace([' ', '_'], "-");
+        let t = if t == "proceedings-article" {
+            "conference-paper".to_string()
+        } else {
+            t
+        };
+        if LIST_WORK_TYPES.contains(&t.as_str()) && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
 }
 
 /// At or above this, Jev confirms the planner's `after_date`.
@@ -1294,6 +1506,11 @@ impl Scholar {
         None
     }
 
+    /// Was an `OPENALEX_API_KEY` given (its own daily budget)?
+    pub fn has_key(&self) -> bool {
+        self.key.is_some()
+    }
+
     /// One billed works search, cached under lane `openalex` by query, page
     /// and `after_date`. `None` when refused by the budget or failed.
     pub async fn search(
@@ -1304,6 +1521,21 @@ impl Scholar {
         page: u32,
         per_page: u32,
     ) -> Option<(u64, Vec<Work>)> {
+        self.search_sorted(query, filter, after_date, page, per_page, None)
+            .await
+    }
+
+    /// `search` in an explicit order (`cited_by_count:desc`); `None` keeps
+    /// OpenAlex's relevance order and the cache key `search` always had.
+    pub async fn search_sorted(
+        &self,
+        query: &str,
+        filter: Option<&str>,
+        after_date: Option<&str>,
+        page: u32,
+        per_page: u32,
+        sort: Option<&str>,
+    ) -> Option<(u64, Vec<Work>)> {
         let mut filters: Vec<String> = Vec::new();
         if let Some(f) = filter {
             filters.push(f.to_string());
@@ -1311,7 +1543,11 @@ impl Scholar {
         if let Some(d) = after_date {
             filters.push(format!("from_publication_date:{d}"));
         }
-        let policy = filters.join(",");
+        let mut policy = filters.join(",");
+        let filter_param = policy.clone();
+        if let Some(s) = sort {
+            policy.push_str(&format!("|sort={s}"));
+        }
         let limit = (page as usize) * 1000 + per_page as usize;
         if let Some(raw) = self
             .cache
@@ -1331,8 +1567,11 @@ impl Scholar {
         if !query.is_empty() {
             params.push(("search", query.to_string()));
         }
-        if !policy.is_empty() {
-            params.push(("filter", policy.clone()));
+        if !filter_param.is_empty() {
+            params.push(("filter", filter_param));
+        }
+        if let Some(s) = sort {
+            params.push(("sort", s.to_string()));
         }
         let url = self.openalex_url("/works", &params);
         let (body, cost) = self
@@ -1548,6 +1787,30 @@ impl Scholar {
         Some(self.keep(url, meta))
     }
 
+    /// The published version of a preprint or working paper (one billed search):
+    /// same normalised title, published at a venue, a plausible year. OpenAlex
+    /// keeps NBER w25018 and its 2021 Journal of Econometrics article apart.
+    pub async fn published_version(
+        &self,
+        title: &str,
+        year: Option<u32>,
+        not_id: Option<&str>,
+    ) -> Option<(PaperMeta, String)> {
+        let q = normalize_title_query(title);
+        let (_, works) = self
+            .search("", Some(&format!("title.search:{q}")), None, 1, 5)
+            .await?;
+        let want = normalize_work_title(title);
+        let w = works.iter().find(|w| {
+            normalize_work_title(w.title.as_deref().unwrap_or_default()) == want
+                && w.openalex_id().as_deref() != not_id
+                && w.list_status().0 == Some(true)
+                && version_year_plausible(year, w.publication_year.as_ref().and_then(Value::as_u64))
+        })?;
+        let link = w.link().unwrap_or_default();
+        Some((self.complete(&link, w).await, link))
+    }
+
     /// A work's metadata with its retraction status, for discovery and lists.
     pub async fn complete(&self, url: &str, w: &Work) -> PaperMeta {
         let meta = self
@@ -1624,6 +1887,178 @@ mod tests {
 
     fn work(v: Value) -> Work {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn a_paper_list_hit_becomes_a_candidate_by_its_id_or_its_scholarly_host() {
+        let id = |u: &str| match paper_route(u) {
+            Some(PaperRoute::Id(x)) => Some(x),
+            _ => None,
+        };
+        assert_eq!(
+            id("https://arxiv.org/abs/1810.04805v2").as_deref(),
+            Some("https://arxiv.org/pdf/1810.04805")
+        );
+        assert_eq!(
+            id("https://aclanthology.org/N19-1423.pdf").as_deref(),
+            Some("https://doi.org/10.18653/v1/N19-1423")
+        );
+        assert_eq!(
+            id("https://aclanthology.org/2020.acl-main.703/").as_deref(),
+            Some("https://doi.org/10.18653/v1/2020.acl-main.703")
+        );
+        let nejm = "https://www.nejm.org/doi/full/10.1056/NEJMoa2016638";
+        assert_eq!(id(nejm).as_deref(), Some(nejm));
+        assert_eq!(
+            id("https://pubmed.ncbi.nlm.nih.gov/32492293/").as_deref(),
+            Some("https://pubmed.ncbi.nlm.nih.gov/32492293/")
+        );
+        // A scholarly page without an id goes by its title; a blog's list of
+        // papers is no candidate, and its text is never extracted.
+        assert_eq!(
+            paper_route("https://openreview.net/forum?id=r1xMH1BtvB"),
+            Some(PaperRoute::Title)
+        );
+        assert_eq!(
+            paper_route("https://proceedings.neurips.cc/paper/2020/hash/1457c0d6-Abstract.html"),
+            Some(PaperRoute::Title)
+        );
+        assert_eq!(paper_route("https://example.blog/top-10-nlp-papers"), None);
+        assert_eq!(
+            acl_doi_url("https://aclanthology.org/events/acl-2020/"),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_journal_or_proceedings_location_publishes_a_list_row() {
+        let loc = |name: &str, kind: &str, published: bool, url: &str| {
+            serde_json::json!({
+                "landing_page_url": url,
+                "is_published": published,
+                "source": {"display_name": name, "type": kind}
+            })
+        };
+        // GWTC-4.0: ApJL behind a repository primary location.
+        let mut gwtc4 = transformer();
+        gwtc4["type"] = "article".into();
+        gwtc4["primary_location"] = loc(
+            "Zurich Open Repository",
+            "repository",
+            true,
+            "https://zora.uzh.ch/x",
+        );
+        gwtc4["best_oa_location"] = Value::Null;
+        gwtc4["locations"] = serde_json::json!([
+            loc(
+                "Zurich Open Repository",
+                "repository",
+                true,
+                "https://zora.uzh.ch/x"
+            ),
+            loc(
+                "The Astrophysical Journal Letters",
+                "journal",
+                true,
+                "https://iopscience.iop.org/y"
+            ),
+        ]);
+        assert_eq!(
+            work(gwtc4).list_status(),
+            (Some(true), Some("The Astrophysical Journal Letters".into()))
+        );
+        // GWTC-5.0's introduction: a university portal and arXiv only.
+        let mut gwtc5 = transformer();
+        gwtc5["type"] = "preprint".into();
+        gwtc5["primary_location"] = loc(
+            "University of Birmingham Research Portal",
+            "repository",
+            true,
+            "https://bham.ac.uk/z",
+        );
+        gwtc5["best_oa_location"] = Value::Null;
+        gwtc5["locations"] = serde_json::json!([loc(
+            "arXiv",
+            "repository",
+            false,
+            "https://arxiv.org/abs/2605.27223"
+        )]);
+        assert_eq!(
+            work(gwtc5).list_status(),
+            (Some(false), Some("arXiv".into()))
+        );
+        // NBER w25018: its own location says published; a working paper still.
+        let mut nber = transformer();
+        nber["type"] = "report".into();
+        nber["primary_location"] = loc(
+            "National Bureau of Economic Research",
+            "repository",
+            true,
+            "https://nber.org/w",
+        );
+        nber["best_oa_location"] = Value::Null;
+        nber["locations"] = serde_json::json!([]);
+        assert_eq!(
+            work(nber).list_status(),
+            (
+                Some(false),
+                Some("National Bureau of Economic Research".into())
+            )
+        );
+        // The Transformer, whose locations name no source type: unknown.
+        assert_eq!(work(transformer()).list_status().0, None);
+        let meta = work_meta(&work(transformer()));
+        assert_eq!(meta.work_type, "conference-paper");
+    }
+
+    #[test]
+    fn a_published_version_and_a_date_bound_are_checked_on_the_year() {
+        assert!(version_year_plausible(Some(2018), Some(2021)));
+        assert!(version_year_plausible(Some(2021), Some(2020)));
+        assert!(!version_year_plausible(Some(2018), Some(1974)));
+        assert!(!version_year_plausible(None, Some(2021)));
+        // "since 2013": Kilian 1992 and the 1974 book are out, in code.
+        assert!(outside_date_bounds(Some(1992), Some("2013-01-01"), None));
+        assert!(!outside_date_bounds(Some(2013), Some("2013-06-01"), None));
+        assert!(outside_date_bounds(
+            Some(2021),
+            Some("2017-01-01"),
+            Some("2020-12-31")
+        ));
+        assert!(!outside_date_bounds(None, Some("2017-01-01"), None));
+        assert!(!outside_date_bounds(Some(1990), None, None));
+    }
+
+    #[test]
+    fn a_work_is_known_by_its_ids_and_its_reviewed_version_is_kept() {
+        let w = work_meta(&work(transformer()));
+        assert_eq!(
+            work_keys(&w),
+            [
+                "W2626778328",
+                "doi:10.48550/arxiv.1706.03762",
+                "arxiv:1706.03762"
+            ]
+        );
+        let pre = PaperMeta {
+            kind: PaperKind::Preprint,
+            cited_by: Some(9_000),
+            ..Default::default()
+        };
+        let journal = PaperMeta {
+            kind: PaperKind::Journal,
+            cited_by: Some(10),
+            ..Default::default()
+        };
+        assert!(prefer_version(&journal, &pre));
+        assert!(!prefer_version(&pre, &journal));
+        // A preprint record that carries a published location counts as reviewed.
+        let merged = PaperMeta {
+            peer_reviewed_version: true,
+            ..pre.clone()
+        };
+        assert!(prefer_version(&merged, &journal));
+        assert!(work_keys(&PaperMeta::default()).is_empty());
     }
 
     #[test]

@@ -2139,84 +2139,6 @@ struct RoundSnapshot {
     untried: usize,
 }
 
-/// A paper list's rows no work has resolved, and what can still resolve
-/// them, for steer. Round 1 (2026-12-12): with OpenAlex throttled, L2 ran 34
-/// rounds to 325 rows, 0 complete, steer reading `missing_fields` throughout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-struct PaperResolution {
-    /// Rows no work has resolved: never complete while so.
-    awaiting: usize,
-    /// Of those, rows this run can still resolve.
-    resolvable: usize,
-    /// A new row without a paper id in its link can still be matched by title.
-    title_route_open: bool,
-}
-
-/// Mirrors `resolve_paper_records`: an untried row resolves by the id in its
-/// link while lookups answer (arXiv also has its own API), else by title
-/// while the title share lasts and OpenAlex searches answer.
-fn paper_resolution(
-    store: &BTreeMap<String, Record>,
-    tried: &HashSet<String>,
-    title_searches_left: usize,
-    can_search: bool,
-    can_lookup: bool,
-) -> PaperResolution {
-    let title_route_open = can_search && title_searches_left > 0;
-    let mut by_title = 0usize;
-    let mut resolvable = 0usize;
-    let mut awaiting = 0usize;
-    for (key, r) in store.iter().filter(|(_, r)| r.paper.is_none()) {
-        awaiting += 1;
-        if tried.contains(key) {
-            continue;
-        }
-        let ids = crate::scholar::ids_from_url(&paper_link(r.get("link")));
-        if ids.any() {
-            resolvable += usize::from(can_lookup || ids.arxiv.is_some());
-        } else {
-            by_title += 1;
-        }
-    }
-    if title_route_open {
-        resolvable += by_title.min(title_searches_left);
-    }
-    PaperResolution {
-        awaiting,
-        resolvable,
-        title_route_open,
-    }
-}
-
-/// Told to steer beside `paper_resolution`.
-const PAPER_RESOLUTION_NOTE: &str = "This is a paper list: a row's bibliographic fields are \
-     filled only by resolving it to an OpenAlex work, never by searching the web, and an \
-     unresolved row is never complete. `paper_resolution.awaiting` rows are unresolved and only \
-     `paper_resolution.resolvable` of them can still be resolved. While `title_route_open` is \
-     false, newly found rows without a paper id in their link cannot be resolved either, so \
-     more searching adds rows that cannot become complete.";
-
-/// The report note for a paper list's unresolved rows: why they stayed so.
-fn unresolved_rows_note(
-    unresolved: usize,
-    unsearched: usize,
-    search_throttled: bool,
-) -> Option<String> {
-    if unresolved > 0 && search_throttled {
-        return Some(format!(
-            "{unresolved} row(s) are listed as unresolved and cannot be complete: OpenAlex \
-             searches were throttled (HTTP 429), so rows without a paper id in their link \
-             could not be matched by title."
-        ));
-    }
-    (unsearched > 0).then(|| {
-        format!(
-            "{unsearched} row(s) were not looked up in OpenAlex by title: the run's share of \
-             title searches was spent. They are listed as unresolved."
-        )
-    })
-}
-
 /// Non-empty values across every record, the subject field aside.
 fn filled_values(store: &BTreeMap<String, Record>, mission: &Mission) -> usize {
     let entity = mission.entity_field.as_str();
@@ -5024,7 +4946,29 @@ fn paper_field_for(field: &str) -> Option<&'static str> {
         "citation_count" | "cited_by" | "number_of_citations" | "citations" => "citations",
         "author" | "authors" | "first_author" | "lead_author" => "authors",
         "preprint" => "preprint",
-        _ => return None,
+        // The classifier also coins compounds: L1 `doi_or_eprint_link`, L4
+        // `is_preprint`, L3 `first_author_or_trial_group` stayed empty and no
+        // row was complete (round 2, 2026-12-12).
+        f => {
+            let has = |words: &[&str]| f.split(['_', '-', ' ']).any(|t| words.contains(&t));
+            if has(&["preprint", "preprints"]) {
+                "preprint"
+            } else if has(&["doi", "link", "url", "arxiv", "eprint", "pdf"]) {
+                "link"
+            } else if has(&["author", "authors"]) {
+                "authors"
+            } else if has(&["journal", "venue", "conference", "proceedings"]) {
+                "venue"
+            } else if has(&["citation", "citations", "cited"]) {
+                "citations"
+            } else if has(&["year"]) {
+                "year"
+            } else if has(&["title"]) {
+                "title"
+            } else {
+                return None;
+            }
+        }
     })
 }
 
@@ -5050,53 +4994,50 @@ fn is_value_field(mission: &Mission, field: &str) -> bool {
     field != mission.entity_field && !is_paper_field(mission, field)
 }
 
-/// Drops retracted works from a paper list and returns how many keys are new.
-/// By key, so a later page listing the paper again cannot bring it back as an
-/// unresolved row.
-fn exclude_retracted(
-    store: &mut BTreeMap<String, Record>,
-    excluded: &mut HashSet<String>,
-) -> usize {
-    let mut new = 0;
-    for (k, r) in store.iter() {
-        if r.paper
-            .as_ref()
-            .is_some_and(|p| p.retraction == Some(Retraction::Retracted))
-            && excluded.insert(k.clone())
-        {
-            new += 1;
-        }
-    }
-    store.retain(|k, _| !excluded.contains(k));
-    new
-}
-
 /// How a finished list is ordered after its complete rows come first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecordOrder {
     /// Best grounded first.
     Default,
-    /// A paper list: most cited first.
+    /// A paper list: most on topic, then most cited, then newest.
     Papers,
+}
+
+/// A paper's topic probability in quarters: tenths put uncited 2026 preprints
+/// at 0.95 above Goodman-Bacon's 10,169-cited 0.94 (L5, 2026-12-12).
+fn relevance_band(r: &Record) -> i64 {
+    (r.relevance.unwrap_or(0.0) * 4.0).floor() as i64
 }
 
 /// The order of a finished list: complete rows first, then `order`'s tiebreak.
 fn rank_records(records: &mut [Record], mission: &Mission, order: RecordOrder) {
-    records.sort_by(|a, b| {
-        let a_c = is_complete(a, mission);
-        let b_c = is_complete(b, mission);
-        match b_c.cmp(&a_c) {
-            std::cmp::Ordering::Equal if order == RecordOrder::Papers => {
-                let cites = |r: &Record| r.get("citations").parse::<u64>().unwrap_or(0);
-                cites(b).cmp(&cites(a))
-            }
-            std::cmp::Ordering::Equal => b
-                .grounding
-                .partial_cmp(&a.grounding)
-                .unwrap_or(std::cmp::Ordering::Equal),
-            o => o,
+    records.sort_by(|a, b| record_order(a, b, mission, order));
+}
+
+/// `rank_records`' comparison of two rows.
+fn record_order(
+    a: &Record,
+    b: &Record,
+    mission: &Mission,
+    order: RecordOrder,
+) -> std::cmp::Ordering {
+    let a_c = is_complete(a, mission);
+    let b_c = is_complete(b, mission);
+    match b_c.cmp(&a_c) {
+        std::cmp::Ordering::Equal if order == RecordOrder::Papers => {
+            let cites = |r: &Record| r.get("citations").parse::<u64>().unwrap_or(0);
+            let year = |r: &Record| r.get("year").parse::<u32>().unwrap_or(0);
+            relevance_band(b)
+                .cmp(&relevance_band(a))
+                .then(cites(b).cmp(&cites(a)))
+                .then(year(b).cmp(&year(a)))
         }
-    });
+        std::cmp::Ordering::Equal => b
+            .grounding
+            .partial_cmp(&a.grounding)
+            .unwrap_or(std::cmp::Ordering::Equal),
+        o => o,
+    }
 }
 
 /// A resolved work's values for the paper fields, always non-empty but for a
@@ -5113,12 +5054,12 @@ fn paper_values(meta: &PaperMeta, fallback_link: &str) -> Vec<(&'static str, Str
                 .map(|a| format!("https://arxiv.org/abs/{a}"))
         })
         .unwrap_or_default();
-    let preprint = if meta.label.contains("preprint copy") {
-        "copy"
-    } else if meta.label.split("; ").any(|l| l == "preprint") {
-        "yes"
-    } else {
-        "no"
+    // Three states from the record's locations (`Work::list_status`): a
+    // label read "preprint copy" for a published work's repository copy.
+    let preprint = match meta.published {
+        Some(true) => "no",
+        Some(false) => "yes",
+        None => "unknown",
     };
     vec![
         ("title", meta.title.clone()),
@@ -5126,7 +5067,7 @@ fn paper_values(meta: &PaperMeta, fallback_link: &str) -> Vec<(&'static str, Str
         ("year", meta.year.map(|y| y.to_string()).unwrap_or_default()),
         (
             "venue",
-            meta.venue.clone().unwrap_or_else(|| "unknown".into()),
+            meta.list_venue.clone().unwrap_or_else(|| "unknown".into()),
         ),
         ("link", link),
         (
@@ -5158,17 +5099,6 @@ fn fill_paper_record(rec: &mut Record, meta: &PaperMeta, fallback_link: &str) {
     rec.paper = Some(meta.clone());
 }
 
-/// A row's link as a paper url: a bare DOI ("10.1145/…", what a "DOI" column
-/// holds) becomes its `doi.org` url, a free lookup instead of a billed search.
-fn paper_link(link: &str) -> String {
-    let link = link.trim();
-    if link.starts_with("10.") {
-        format!("https://doi.org/{link}")
-    } else {
-        link.to_string()
-    }
-}
-
 /// Two records resolved to different OpenAlex works are distinct papers,
 /// whatever their titles share.
 fn distinct_works(a: Option<&Record>, b: Option<&Record>) -> bool {
@@ -5176,40 +5106,191 @@ fn distinct_works(a: Option<&Record>, b: Option<&Record>) -> bool {
     matches!((id(a), id(b)), (Some(x), Some(y)) if x != y)
 }
 
-/// Merge records that resolved to the same work, keeping the stronger
-/// constraint verdicts and every filled field. Returns how many were merged.
-fn merge_same_works(store: &mut BTreeMap<String, Record>) -> usize {
-    let mut by_work: HashMap<String, String> = HashMap::new();
-    let mut gone: Vec<(String, String)> = Vec::new();
-    for (k, r) in store.iter() {
-        let Some(id) = r.paper.as_ref().and_then(|p| p.openalex_id.clone()) else {
-            continue;
-        };
-        match by_work.get(&id) {
-            Some(keep) => gone.push((k.clone(), keep.clone())),
-            None => {
-                by_work.insert(id, k.clone());
-            }
-        }
+/// An open-ended paper list's target is the tunable default; an asked count
+/// stands. Returns the target and whether it was implied.
+fn paper_list_target(asked: Option<usize>, default: usize) -> (Option<usize>, bool) {
+    match asked {
+        Some(n) => (Some(n), false),
+        None => (Some(default), true),
     }
-    for (k, keep) in &gone {
-        let Some(dup) = store.remove(k) else { continue };
-        if let Some(w) = store.get_mut(keep) {
-            w.constraint_status =
-                merge_constraint_status(&w.constraint_status, &dup.constraint_status);
-            w.constraint_support = w.constraint_support.max(dup.constraint_support);
-            w.topic_unverified &= dup.topic_unverified;
-            for (f, v) in dup.fields {
-                if w.fields.get(&f).is_none_or(|x| x.trim().is_empty()) && !v.trim().is_empty() {
-                    w.fields.insert(f, v);
+}
+
+/// The note an implied target leaves on the report.
+fn implied_target_note(listed: usize) -> String {
+    format!(
+        "Listed the {listed} most relevant paper{}; ask for more for a longer list.",
+        if listed == 1 { "" } else { "s" }
+    )
+}
+
+/// Keep one row per paper: a second version (preprint and proceedings, under
+/// one title) replaces the row only when `prefer_version` says so, and the
+/// kept row notes the other's arXiv id. Returns whether the key is new.
+fn admit_paper(store: &mut BTreeMap<String, Record>, key: String, mut rec: Record) -> bool {
+    let Some(old) = store.get_mut(&key) else {
+        store.insert(key, rec);
+        return true;
+    };
+    let (Some(new_meta), Some(old_meta)) = (rec.paper.clone(), old.paper.clone()) else {
+        return false;
+    };
+    let status = merge_constraint_status(&old.constraint_status, &rec.constraint_status);
+    let relevance = match (old.relevance, rec.relevance) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    if crate::scholar::prefer_version(&new_meta, &old_meta) {
+        if let Some(p) = rec.paper.as_mut()
+            && p.arxiv_id.is_none()
+        {
+            p.arxiv_id = old_meta.arxiv_id;
+        }
+        // Fields read from the other version's abstract stay with the paper.
+        for (f, v) in &old.fields {
+            if !PAPER_FIELDS.contains(&f.as_str()) && !rec.fields.contains_key(f) {
+                rec.fields.insert(f.clone(), v.clone());
+                if let Some(fs) = old.provenance.get(f) {
+                    rec.provenance.insert(f.clone(), fs.clone());
                 }
             }
-            for (f, fs) in dup.provenance {
-                w.provenance.entry(f).or_insert(fs);
-            }
+        }
+        *old = rec;
+    } else if let Some(p) = old.paper.as_mut()
+        && p.arxiv_id.is_none()
+    {
+        p.arxiv_id = new_meta.arxiv_id;
+    }
+    old.constraint_status = status;
+    old.relevance = relevance;
+    false
+}
+
+/// What a paper list's candidate pool holds, for steer: the facts that decide
+/// whether more rounds can add papers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct PaperPool {
+    /// Works Jev judged, and how many it read as on topic and admitted.
+    judged: usize,
+    admitted: usize,
+    /// Works the last round admitted.
+    admitted_last_round: usize,
+    /// OpenAlex result pages read, and billed searches the run has left.
+    openalex_pages: usize,
+    openalex_searches_left: usize,
+    /// No query, order or page is left to read: no new candidate can come.
+    exhausted: bool,
+}
+
+/// Told to steer beside `PaperPool`.
+const PAPER_POOL_NOTE: &str = "This is a paper list built from OpenAlex works and from paper \
+     pages search found, each matched to its bibliographic record: a row is complete once its \
+     work is judged on topic and within the constraints. `paper_pool` counts the works judged \
+     and admitted and the OpenAlex pages read; when `paper_pool.exhausted` is true no further \
+     candidate can be fetched.";
+
+/// The order an OpenAlex result list is read in: relevance finds the topic,
+/// citations the landmark papers relevance ranks below its near-namesakes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum OaSort {
+    Relevance,
+    Citations,
+}
+
+impl OaSort {
+    fn param(self) -> Option<&'static str> {
+        match self {
+            OaSort::Relevance => None,
+            OaSort::Citations => Some("cited_by_count:desc"),
         }
     }
-    gone.len()
+}
+
+/// OpenAlex result pages per query and order: past four pages of 25 both
+/// orders drift off topic (round 2, 2026-12-12: L4 page 2-5 admitted 2-3 of 25).
+const OA_MAX_PAGES: u32 = 4;
+
+/// Where a paper list stands in its OpenAlex queries: the current query is
+/// read in both orders, page by page, until each order runs short, drifts
+/// off topic or reaches `OA_MAX_PAGES`; then the next query.
+#[derive(Debug, Clone)]
+struct OaCursor {
+    /// Query indices, the picked one first.
+    order: Vec<usize>,
+    pos: usize,
+    next: HashMap<(usize, OaSort), u32>,
+}
+
+impl OaCursor {
+    fn new(queries: usize, pick: usize) -> Self {
+        let pick = if pick < queries { pick } else { 0 };
+        let order: Vec<usize> = std::iter::once(pick)
+            .chain((0..queries).filter(|&i| i != pick))
+            .take(queries)
+            .collect();
+        let next = order
+            .iter()
+            .flat_map(|&q| [((q, OaSort::Relevance), 1), ((q, OaSort::Citations), 1)])
+            .collect();
+        Self {
+            order,
+            pos: 0,
+            next,
+        }
+    }
+
+    /// This round's pages: the current query's next page in each open order.
+    fn slots(&self) -> Vec<(usize, OaSort, u32)> {
+        let Some(&q) = self.order.get(self.pos) else {
+            return Vec::new();
+        };
+        [OaSort::Relevance, OaSort::Citations]
+            .into_iter()
+            .filter_map(|s| self.next.get(&(q, s)).map(|&p| (q, s, p)))
+            .collect()
+    }
+
+    /// A page read: a short page, one with nothing admitted, or the page cap
+    /// closes its order; a query with both orders closed gives way.
+    fn record(&mut self, q: usize, sort: OaSort, page: u32, works: usize, admitted: usize) {
+        if works < OA_PER_PAGE as usize || admitted == 0 || page >= OA_MAX_PAGES {
+            self.next.remove(&(q, sort));
+        } else {
+            self.next.insert((q, sort), page + 1);
+        }
+        self.advance();
+    }
+
+    /// Leave the current query for the next one.
+    fn skip_query(&mut self) {
+        if let Some(&q) = self.order.get(self.pos) {
+            self.next.remove(&(q, OaSort::Relevance));
+            self.next.remove(&(q, OaSort::Citations));
+        }
+        self.advance();
+    }
+
+    fn advance(&mut self) {
+        while self.pos < self.order.len() && self.slots().is_empty() {
+            self.pos += 1;
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.pos >= self.order.len()
+    }
+}
+
+/// Works per OpenAlex result page on a paper list.
+const OA_PER_PAGE: u32 = 25;
+
+/// A paper list's requested fields no bibliographic record fills.
+fn abstract_fields(mission: &Mission) -> Vec<String> {
+    mission
+        .fields
+        .iter()
+        .filter(|f| !PAPER_FIELDS.contains(&f.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// The topical-membership noul for an OpenAlex work: the index ranks by
@@ -5231,6 +5312,43 @@ fn work_topic_question(topic: &str, title: &str, abstract_text: &str) -> Value {
         "yes: its title and abstract show it is about that subject, as the request means it",
         "no: it is about something else, or mentions the subject only in passing",
     )
+}
+
+/// Does constraint `j` only restate the list's subject? Measured round 2
+/// (2026-12-12, L5): asked per work, "focuses on DiD with staggered adoption
+/// and heterogeneous effects" read `ambiguous` on Callaway and Sant'Anna.
+fn subject_constraint_question(j: usize) -> Value {
+    noul(
+        &format!(
+            "Is `constraints.c{j}` part of the subject `topic` already names, so that any \
+             paper about `topic` meets it, rather than an extra condition a paper about `topic` \
+             could fail, such as a date, venue, publication type or status?"
+        ),
+        "It restates the subject `topic` names, or a part of it.",
+        "It adds a condition that a paper about `topic` could still fail.",
+    )
+}
+
+/// The retraction status as a record fact: L3's "not retracted" read
+/// `not_addressed` on every trial while the checked status sat unused.
+fn retraction_fact(r: Option<Retraction>) -> Option<String> {
+    Some(
+        match r? {
+            Retraction::Clear => "retraction=not retracted (checked in OpenAlex and Crossref)",
+            Retraction::Retracted => "retraction=retracted",
+            Retraction::Unknown => "retraction=could not be checked",
+        }
+        .to_string(),
+    )
+}
+
+/// A subject constraint's verdict, read off the work's topic noul.
+fn subject_verdict(topic: WorkTopic) -> ConstraintVerdict {
+    match topic {
+        WorkTopic::On => ConstraintVerdict::Supports,
+        WorkTopic::Off => ConstraintVerdict::Contradicts,
+        WorkTopic::Unverified => ConstraintVerdict::NotAddressed,
+    }
 }
 
 /// The five-way constraint question for an OpenAlex work: its record's
@@ -5413,9 +5531,27 @@ struct ScholarlyPlan {
     after_date: Option<String>,
     openalex_queries: Vec<String>,
     openalex_pick: usize,
+    /// Paper lists only, Jev-confirmed like `after_date`: the last allowed
+    /// publication day and the OpenAlex work types the request limits to.
+    before_date: Option<String>,
+    work_types: Vec<String>,
+    /// Paper lists: titles (and years) the planner named, for exact lookup.
+    named_papers: Vec<(String, Option<u32>)>,
 }
 
 impl ScholarlyPlan {
+    /// The OpenAlex filter a paper list's searches carry beside `after_date`.
+    fn list_filter(&self) -> Option<String> {
+        let mut f: Vec<String> = Vec::new();
+        if let Some(d) = &self.before_date {
+            f.push(format!("to_publication_date:{d}"));
+        }
+        if !self.work_types.is_empty() {
+            f.push(format!("type:{}", self.work_types.join("|")));
+        }
+        (!f.is_empty()).then(|| f.join(","))
+    }
+
     fn source_policy(&self) -> crate::browser::SourcePolicy {
         crate::browser::SourcePolicy {
             include_domains: self.domains.clone(),
@@ -5433,6 +5569,34 @@ struct PlannerScholarly {
     after_date: Option<String>,
     #[serde(default)]
     openalex_search: String,
+    #[serde(default)]
+    before_date: Option<String>,
+    #[serde(default)]
+    publication_types: Vec<String>,
+    #[serde(default)]
+    landmark_papers: Vec<PlannerPaper>,
+}
+
+/// A paper the planner names for a list: looked up by exact title, never trusted.
+#[derive(Debug, Default, Deserialize)]
+struct PlannerPaper {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    year: Option<u32>,
+}
+
+/// Papers the planner may name per list run.
+const NAMED_PAPERS_MAX: usize = 8;
+
+/// A named paper's lookup is the paper only when the years agree within two:
+/// an exact-title match alone took "Aurora" to a 1974 book (round 2, L1).
+fn named_paper_plausible(named: Option<u32>, found: Option<u32>) -> bool {
+    match (named, found) {
+        (None, _) => true,
+        (Some(n), Some(f)) => n.abs_diff(f) <= 2,
+        (Some(_), None) => false,
+    }
 }
 
 /// Code-built OpenAlex keyword candidates: anchors with the topic, the topic
@@ -5459,6 +5623,53 @@ fn openalex_candidates(m: &Mission, planner: &str) -> Vec<String> {
     out
 }
 
+/// A list's OpenAlex query without the request's framing words: round 2
+/// (2026-12-12) searched "landmark papers introducing pre-trained Transformer
+/// language models", and the index matches every word it is given.
+fn list_query(q: &str) -> String {
+    const FRAMING: &[&str] = &[
+        "paper",
+        "papers",
+        "landmark",
+        "seminal",
+        "key",
+        "main",
+        "important",
+        "relevant",
+        "influential",
+        "notable",
+        "major",
+        "academic",
+        "scholarly",
+        "article",
+        "articles",
+        "publication",
+        "publications",
+        "study",
+        "studies",
+        "literature",
+        "state-of-the-art",
+    ];
+    const LEADING: &[&str] = &[
+        "on",
+        "about",
+        "of",
+        "for",
+        "in",
+        "introducing",
+        "presenting",
+    ];
+    let words: Vec<&str> = q
+        .split_whitespace()
+        .filter(|w| !FRAMING.contains(&w.to_lowercase().as_str()))
+        .collect();
+    let start = words
+        .iter()
+        .position(|w| !LEADING.contains(&w.to_lowercase().as_str()))
+        .unwrap_or(words.len());
+    words[start..].join(" ")
+}
+
 /// Planner domains whose admission noul reached the floor; a failed ask
 /// (`None`) admits nothing.
 fn admitted_domains(domains: &[String], verdicts: &[Option<f64>]) -> Vec<String> {
@@ -5472,6 +5683,21 @@ fn admitted_domains(domains: &[String], verdicts: &[Option<f64>]) -> Vec<String>
 
 /// The scholarly plan prompt: the request and today's date, no page text.
 fn scholarly_plan_prompt(request: &str, today: &str, list: bool) -> String {
+    // Round 2 (2026-12-12): L2's "transformer language model NeurIPS ICLR ACL
+    // NAACL" brought 24 of 25 works its venue constraint contradicted.
+    let list_tail = if list {
+        " No venue names, years, dates or words such as \"papers\" or \"landmark\" in it: those are filters, applied separately.\n\
+         - before_date: the last day a qualifying paper may be published, as YYYY-MM-DD, only \
+         when the request sets an upper bound (\"between 2017 and 2020\" is 2020-12-31), else \
+         null.\n\
+         - publication_types: only when the request limits the kind of publication, the kinds \
+         it allows among article, review, preprint, conference-paper, book-chapter (\"published \
+         in peer-reviewed journals\" is [\"article\"]); else an empty list.\n\
+         - landmark_papers: up to 8 papers this request asks for that you know exist, each with \
+         its exact title and year; else an empty list. Each is looked up and checked."
+    } else {
+        ""
+    };
     let domains = if list {
         "domains: an empty list."
     } else {
@@ -5491,7 +5717,7 @@ fn scholarly_plan_prompt(request: &str, today: &str, list: bool) -> String {
          request names) is no date limit.\n\
          - openalex_search: a short keyword query (3 to 8 words) for a scholarly index that \
          finds the papers this request is about: their subject and the names that identify them, \
-         no instruction words."
+         no instruction words.{list_tail}"
     )
 }
 
@@ -5504,7 +5730,7 @@ impl Scout {
         let list = mission.is_harvest();
         let mut raw = PlannerScholarly::default();
         if use_planner {
-            let schema = json!({
+            let mut schema = json!({
                 "type": "object",
                 "properties": {
                     "domains": {"type": "array", "items": {"type": "string"}},
@@ -5514,6 +5740,31 @@ impl Scout {
                 "required": ["domains", "after_date", "openalex_search"],
                 "additionalProperties": false
             });
+            if list {
+                schema["properties"]["before_date"] = json!({"type": ["string", "null"]});
+                schema["properties"]["publication_types"] =
+                    json!({"type": "array", "items": {"type": "string"}});
+                schema["properties"]["landmark_papers"] = json!({
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string"},
+                            "year": {"type": ["integer", "null"]}
+                        },
+                        "required": ["title", "year"],
+                        "additionalProperties": false
+                    }
+                });
+                schema["required"] = json!([
+                    "domains",
+                    "after_date",
+                    "openalex_search",
+                    "before_date",
+                    "publication_types",
+                    "landmark_papers"
+                ]);
+            }
             let prompt = scholarly_plan_prompt(&mission.query, &self.today, list);
             match self
                 .timed(
@@ -5540,7 +5791,28 @@ impl Scout {
             .after_date
             .as_deref()
             .and_then(|d| crate::scholar::normalize_after_date(d, &self.today));
-        let candidates = openalex_candidates(mission, &raw.openalex_search);
+        let mut candidates = openalex_candidates(mission, &raw.openalex_search);
+        if list {
+            let mut cleaned: Vec<String> = Vec::new();
+            for c in candidates.iter().map(|c| list_query(c)) {
+                if !c.is_empty() && !cleaned.iter().any(|o| o.eq_ignore_ascii_case(&c)) {
+                    cleaned.push(c);
+                }
+            }
+            if !cleaned.is_empty() {
+                candidates = cleaned;
+            }
+        }
+        let before = raw
+            .before_date
+            .as_deref()
+            .and_then(crate::scholar::normalize_before_date)
+            .filter(|_| list);
+        let types = if list {
+            crate::scholar::list_work_types(&raw.publication_types)
+        } else {
+            Vec::new()
+        };
 
         let mut qs: Vec<(String, Value)> = Vec::new();
         for (i, _) in domains.iter().enumerate() {
@@ -5569,6 +5841,29 @@ impl Scout {
                 ),
             ));
         }
+        if before.is_some() {
+            qs.push((
+                "before".into(),
+                noul(
+                    "Does `request` restrict the sources to those published on or before \
+                     `before_date`?",
+                    "The request limits sources to that date or earlier, and `before_date` is \
+                     the last day it allows.",
+                    "The request sets no such limit, or `before_date` is the wrong day.",
+                ),
+            ));
+        }
+        if !types.is_empty() {
+            qs.push((
+                "types".into(),
+                noul(
+                    "Does `request` limit the papers to these kinds of publication only, so \
+                     that a work of any kind outside `publication_types` cannot qualify?",
+                    "The request allows only those kinds of publication.",
+                    "The request allows other kinds too, or does not limit the kind.",
+                ),
+            ));
+        }
         let ids: Vec<String> = (0..candidates.len()).map(|i| format!("c{i}")).collect();
         if use_planner && candidates.len() >= 2 {
             let options: Vec<(&str, &str)> = ids
@@ -5589,14 +5884,23 @@ impl Scout {
         }
         let mut plan = ScholarlyPlan {
             domains: crate::scholar::policy_domains(&[]),
-            after_date: None,
             openalex_queries: candidates.clone(),
-            openalex_pick: 0,
+            named_papers: if list {
+                raw.landmark_papers
+                    .iter()
+                    .map(|p| (crate::scholar::clean_meta_text(&p.title, 300), p.year))
+                    .filter(|(t, _)| t.split_whitespace().count() >= 2)
+                    .take(NAMED_PAPERS_MAX)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
         };
         if qs.is_empty() {
             return plan;
         }
-        let state = json!({
+        let mut state = json!({
             "request": mission.query,
             "today": self.today,
             "after_date": date,
@@ -5607,6 +5911,10 @@ impl Scout {
                 .map(|(id, c)| (id.clone(), Value::String(c.clone())))
                 .collect::<serde_json::Map<String, Value>>(),
         });
+        if list {
+            state["before_date"] = json!(before);
+            state["publication_types"] = json!(types);
+        }
         let answers = self
             .timed(
                 "1e scholarly plan (Jev)",
@@ -5625,11 +5933,17 @@ impl Scout {
             (0..domains.len()).map(|i| sane(&format!("d{i}"))).collect();
         plan.domains = crate::scholar::policy_domains(&admitted_domains(&domains, &verdicts));
         plan.after_date = crate::scholar::confirmed_after_date(date, sane("after"));
+        plan.before_date = crate::scholar::confirmed_after_date(before, sane("before"));
+        if sane("types").is_some_and(|p| p >= crate::scholar::AFTER_DATE_FLOOR) {
+            plan.work_types = types;
+        }
         plan.openalex_pick = ids.iter().position(|id| *id == a.choice("oa")).unwrap_or(0);
         tracing::info!(
             domains = plan.domains.len(),
             admitted = plan.domains.len() - crate::scholar::ACADEMIC_CORE_DOMAINS.len(),
             after_date = ?plan.after_date,
+            before_date = ?plan.before_date,
+            work_types = ?plan.work_types,
             openalex = ?plan.openalex_queries.get(plan.openalex_pick),
             "scholarly plan settled"
         );
@@ -5847,7 +6161,7 @@ impl Scout {
         if mission.academic {
             let t = self.t();
             self.scholar.budget.set_cap(if mission.is_harvest() {
-                t.openalex_searches_list
+                t.openalex_list_cap(self.scholar.has_key())
             } else {
                 t.openalex_searches_answer
             });
@@ -5880,10 +6194,12 @@ impl Scout {
             let mut enrich_templates: HashMap<String, EnrichTemplates> = HashMap::new();
             // Concurrently: one small call per field, and a stalled provider
             // used to hold each in turn for its full timeout.
+            // A paper list is filled from bibliographic records alone: no
+            // enrich templates, listability asks or page loop.
             let value_fields: Vec<String> = mission
                 .fields
                 .iter()
-                .filter(|f| is_value_field(&mission, f))
+                .filter(|f| !mission.paper_list && is_value_field(&mission, f))
                 .cloned()
                 .collect();
             let written = futures::future::join_all(
@@ -5908,13 +6224,26 @@ impl Scout {
                     "{dropped} constraint(s) that restated a determination field were dropped:                      the field records the answer per entity, and the constraint would have                      excluded every entity whose answer is no."
                 ));
             }
-            self.judge_listability(&mut mission).await;
+            let mut implied_target = false;
+            if mission.paper_list {
+                let (target, implied) =
+                    paper_list_target(mission.target_count, self.t().academic_list_default);
+                mission.target_count = target;
+                implied_target = implied;
+            } else {
+                self.judge_listability(&mut mission).await;
+            }
             // The report was cloned before the judgment; carry the effective
             // mission (unlistable flags, listing core) into the payload so a
             // reader sees the goals the run actually used.
             report.mission = mission.clone();
-            self.run_harvest(&mission, &mut enrich_templates, &mut report)
-                .await?;
+            if mission.paper_list {
+                self.run_paper_list(&mission, implied_target, &mut report)
+                    .await?;
+            } else {
+                self.run_harvest(&mission, &mut enrich_templates, &mut report)
+                    .await?;
+            }
             restore_provenance_fields(&mut report, &provenance_fields);
             sanitize_harvest_values(&mut report);
         } else {
@@ -6531,6 +6860,7 @@ impl Scout {
             // Decided at harvest start (`judge_listability`).
             paper_list: false,
             wants_retracted: false,
+            subject_constraints: Vec::new(),
             term_question: false,
         };
 
@@ -6968,6 +7298,7 @@ impl Scout {
             academic: false,
             paper_list: false,
             wants_retracted: false,
+            subject_constraints: Vec::new(),
             term_question: false,
         };
         let new_mission = carried_from_first_parse(new_mission, prev);
@@ -7065,20 +7396,6 @@ impl Scout {
         // work done while the planner was thinking is not thrown away. Empty
         // under `--no-plan`, which keeps that path behaving exactly as before.
         let mut speculative_hits: Vec<(String, Vec<Hit>)> = Vec::new();
-        // Paper lists: OpenAlex works become candidate records (round 1, then
-        // a further page whenever steer maps the bottleneck to discovery).
-        let scholarly = if mission.paper_list {
-            Some(self.scholarly_plan(mission, self.t().research_plan).await)
-        } else {
-            None
-        };
-        let mut openalex_page: u32 = 0;
-        let mut openalex_next = scholarly.is_some();
-        let mut paper_tried: HashSet<String> = HashSet::new();
-        let mut retracted_keys: HashSet<String> = HashSet::new();
-        // The title route's share of the run's billed searches; the rest is
-        // kept for OpenAlex paging.
-        let mut title_searches_left = self.t().openalex_searches_list / 2;
         if self.t().research_plan && mission.is_harvest() {
             // Q1+Q2: propose candidates in code, let one Jev `choice` pick the
             // one to lead with. This is cheap (one request, no generation) and
@@ -7485,6 +7802,7 @@ impl Scout {
                         entity_binding: hr.binding,
                         paper: None,
                         topic_unverified: false,
+                        relevance: None,
                     };
                     match store.get(&key) {
                         Some(existing) if better_or_equal(existing, &record) => {}
@@ -7744,67 +8062,6 @@ impl Scout {
                 }
             }
 
-            // Paper lists: OpenAlex works join as records; page records are
-            // resolved; one work is one record; retracted papers leave.
-            if let Some(plan) = &scholarly {
-                if openalex_next && let Some(q) = plan.openalex_queries.get(plan.openalex_pick) {
-                    openalex_next = false;
-                    openalex_page += 1;
-                    let (recs, withheld, contradicted, off_topic) = self
-                        .timed(
-                            "3b openalex records",
-                            self.openalex_records(
-                                mission,
-                                q,
-                                plan.after_date.as_deref(),
-                                openalex_page,
-                            ),
-                        )
-                        .await;
-                    report.stats.quarantined += withheld;
-                    report.stats.excluded_contradicted += contradicted;
-                    report.stats.off_topic_papers += off_topic;
-                    report.stats.papers_resolved += recs.len();
-                    for (key, rec) in recs {
-                        match store.get_mut(&key) {
-                            Some(existing) => {
-                                let status = merge_constraint_status(
-                                    &existing.constraint_status,
-                                    &rec.constraint_status,
-                                );
-                                let support =
-                                    existing.constraint_support.max(rec.constraint_support);
-                                let link = existing.get("link").to_string();
-                                if let Some(meta) = &rec.paper {
-                                    fill_paper_record(existing, meta, &link);
-                                }
-                                existing.constraint_status = status;
-                                existing.constraint_support = support;
-                                existing.topic_unverified &= rec.topic_unverified;
-                            }
-                            None => {
-                                store.insert(key, rec);
-                            }
-                        }
-                    }
-                }
-                let before_resolve = store.values().filter(|r| r.paper.is_some()).count();
-                self.resolve_paper_records(
-                    &mut store,
-                    &mut paper_tried,
-                    &mut title_searches_left,
-                    &mut report.stats,
-                )
-                .await;
-                report.stats.papers_resolved +=
-                    store.values().filter(|r| r.paper.is_some()).count() - before_resolve;
-                merge_same_works(&mut store);
-                if !mission.wants_retracted {
-                    report.stats.retracted_excluded +=
-                        exclude_retracted(&mut store, &mut retracted_keys);
-                }
-            }
-
             // Package B2.7: collapse near-collision entity keys via a batched
             // Jev score question. Runs before enrichment so the field-fill
             // budget is not spent twice on rows that turn out to be the same.
@@ -7938,28 +8195,8 @@ impl Scout {
                 untried: count_untried(mission, &store, &enrich_attempts, enrich_templates),
             });
             lane_failures_seen = lane_failures_now;
-            let paper_res = mission.paper_list.then(|| {
-                paper_resolution(
-                    &store,
-                    &paper_tried,
-                    title_searches_left,
-                    self.scholar.budget.can_search(),
-                    !self.scholar.budget.lookup_throttled(),
-                )
-            });
             if self.auto {
-                let mut summary = self.summarize_records(mission, &store);
-                // The planner, too, must not aim queries at fields only
-                // resolution fills (round 1: L2/L5 "targeted searches to fill
-                // venue, year and links" every few rounds).
-                if let Some(p) = paper_res {
-                    summary.push_str(&format!(
-                        "\nPaper list: authors, year, venue, link and citations come only from \
-                         OpenAlex resolution, never from searching; {} row(s) unresolved, {} \
-                         still resolvable. Do not write queries to fill those fields.",
-                        p.awaiting, p.resolvable
-                    ));
-                }
+                let summary = self.summarize_records(mission, &store);
                 // Package B2.5: Jev decides satisfied/exhausted/bottleneck.
                 // The LLM is only consulted for writing queries when the
                 // bottleneck names a source-side gap.
@@ -7973,7 +8210,7 @@ impl Scout {
                             gained,
                             barren_rounds,
                             &history,
-                            paper_res,
+                            None,
                         ),
                     )
                     .await;
@@ -8046,8 +8283,6 @@ impl Scout {
                             if let Ok(mut t) = self.tune.write() {
                                 t.queries_per_round = (t.queries_per_round + 2).min(10);
                             }
-                            // A paper list's discovery action: the next page.
-                            openalex_next = scholarly.is_some();
                             // Only ask the LLM planner for fresh queries when
                             // the plan queue is empty; otherwise the next
                             // round will draw from the queue.
@@ -8277,52 +8512,13 @@ impl Scout {
         // A reader shopping the top of the list should meet rows that
         // actually answer every asked field before rows that are only
         // partially filled.
-        // A paper-list record no work matched keeps its paper fields empty.
-        if mission.paper_list {
-            for r in store.values_mut().filter(|r| r.paper.is_none()) {
-                for f in PAPER_FIELDS.iter().filter(|f| **f != "title") {
-                    r.fields.remove(*f);
-                    r.provenance.remove(*f);
-                }
-                report.stats.papers_unresolved += 1;
-            }
-            let unsearched = store
-                .iter()
-                .filter(|(k, r)| r.paper.is_none() && !paper_tried.contains(*k))
-                .count();
-            let unresolved = store.values().filter(|r| r.paper.is_none()).count();
-            if let Some(note) = unresolved_rows_note(
-                unresolved,
-                unsearched,
-                self.scholar.budget.search_throttled(),
-            ) {
-                report.notes.push(note);
-            }
-            if report.stats.retracted_excluded > 0 {
-                report.notes.push(format!(
-                    "{} retracted paper(s) left out of the list.",
-                    report.stats.retracted_excluded
-                ));
-            }
-            if report.stats.off_topic_papers > 0 {
-                report.notes.push(format!(
-                    "{} OpenAlex work(s) left out: judged off the requested topic.",
-                    report.stats.off_topic_papers
-                ));
-            }
-        }
         let m_for_sort = mission.clone();
         let mut records: Vec<Record> = store.into_values().collect();
         let complete_final = records
             .iter()
             .filter(|r| is_complete(r, &m_for_sort))
             .count();
-        let order = if m_for_sort.paper_list {
-            RecordOrder::Papers
-        } else {
-            RecordOrder::Default
-        };
-        rank_records(&mut records, &m_for_sort, order);
+        rank_records(&mut records, &m_for_sort, RecordOrder::Default);
         report.stats.entities_discovered = records.len();
         if records.len() > complete_final {
             report.notes.push(format!(
@@ -8387,6 +8583,643 @@ impl Scout {
         report.records = records;
         Ok(())
     }
+}
+
+/// A candidate paper of one round: its metadata (screened later) and the
+/// link a reader is sent to.
+struct PaperCandidate {
+    meta: PaperMeta,
+    link: String,
+}
+
+/// A paper list's state across rounds.
+#[derive(Default)]
+struct PaperRun {
+    store: BTreeMap<String, Record>,
+    /// Every key of every work judged or excluded: one judgment per paper.
+    seen: HashSet<String>,
+    admitted_ids: HashSet<String>,
+    judged: usize,
+    contradicted_by: Vec<usize>,
+    not_publications: usize,
+    out_of_dates: usize,
+}
+
+/// Why a paper list stopped, for the report.
+fn paper_stop_note(reason: &str) -> String {
+    format!("Stopped: {reason}.")
+}
+
+impl Scout {
+    /// A paper list from bibliographic records only: OpenAlex works and the paper
+    /// pages web search names by id or exact title, never page text (round 2: one
+    /// L2 round spent 2,134 extractions on list pages; 0 of 271 rows complete).
+    async fn run_paper_list(
+        &self,
+        mission: &Mission,
+        implied_target: bool,
+        report: &mut ScoutReport,
+    ) -> Result<()> {
+        let plan = self.scholarly_plan(mission, self.t().research_plan).await;
+        // Search only names candidates here, and a paper id comes from a
+        // scholarly host's url: the core list, no date (dates are per work).
+        self.fetcher.set_policy(Some(crate::browser::SourcePolicy {
+            include_domains: crate::scholar::policy_domains(&[]),
+            after_date: None,
+        }));
+        let filter = plan.list_filter();
+        let mut cursor = OaCursor::new(plan.openalex_queries.len(), plan.openalex_pick);
+        let mut run = PaperRun {
+            contradicted_by: vec![0; mission.constraints.len()],
+            ..Default::default()
+        };
+        let mut version_tried: HashSet<String> = HashSet::new();
+        let mut abstract_tried: HashSet<String> = HashSet::new();
+        let extra_fields = abstract_fields(mission);
+        // The billed searches beside OpenAlex paging: exact-title lookups of
+        // web hits on scholarly hosts, and published versions of working papers.
+        let cap = self.t().openalex_list_cap(self.scholar.has_key());
+        let mut title_left = cap / 2;
+        let mut versions_left = cap / 5;
+        let mut history: Vec<RoundSnapshot> = Vec::new();
+        let mut oa_pages = 0usize;
+        let mut barren_rounds = 0usize;
+        let mut auto_satisfied = false;
+        let mut hit_round_ceiling = false;
+        let mut stop = "the round ceiling was reached";
+
+        for round in 1..=self.t().max_rounds {
+            report.stats.rounds = round;
+            let complete_before = complete_count(&run.store, mission);
+            let slots = if self.scholar.budget.can_search() {
+                cursor.slots()
+            } else {
+                Vec::new()
+            };
+            // Round 1 searches the web with every query candidate and the
+            // request itself: one keyword query found 1 of L1's 10 papers.
+            let web_queries: Vec<String> = if round == 1 {
+                let mut q = plan.openalex_queries.clone();
+                q.push(mission.query.clone());
+                q
+            } else {
+                Vec::new()
+            };
+            if slots.is_empty() && web_queries.is_empty() {
+                stop = "every OpenAlex query and page this run could read was read";
+                break;
+            }
+            report.stats.queries_issued += web_queries.len() + slots.len();
+            let pages = futures::future::join_all(slots.iter().map(|&(q, sort, page)| {
+                self.scholar.search_sorted(
+                    &plan.openalex_queries[q],
+                    filter.as_deref(),
+                    plan.after_date.as_deref(),
+                    page,
+                    OA_PER_PAGE,
+                    sort.param(),
+                )
+            }));
+            let web = async {
+                if web_queries.is_empty() {
+                    Vec::new()
+                } else {
+                    self.fetcher
+                        .search_many(&web_queries, PAPER_WEB_RESULTS)
+                        .await
+                }
+            };
+            let (pages, web) = self
+                .timed("3b paper candidates", futures::future::join(pages, web))
+                .await;
+            oa_pages += pages.iter().filter(|p| p.is_some()).count();
+
+            let mut cands: Vec<PaperCandidate> = Vec::new();
+            let mut slot_works: Vec<(usize, Vec<String>)> = Vec::new();
+            for page in &pages {
+                let works = page.as_ref().map(|(_, w)| w.as_slice()).unwrap_or(&[]);
+                slot_works.push((
+                    works.len(),
+                    works.iter().filter_map(|w| w.openalex_id()).collect(),
+                ));
+                let done = futures::future::join_all(works.iter().map(|w| async move {
+                    let link = w.link().unwrap_or_default();
+                    (self.scholar.complete(&link, w).await, link)
+                }))
+                .await;
+                cands.extend(
+                    done.into_iter()
+                        .map(|(meta, link)| PaperCandidate { meta, link }),
+                );
+            }
+            // Named papers come first: they are the landmarks a request means.
+            let named: Vec<(String, Option<u32>)> = if round == 1 {
+                plan.named_papers.iter().take(title_left).cloned().collect()
+            } else {
+                Vec::new()
+            };
+            title_left -= named.len();
+            let mut routes: Vec<(String, crate::scholar::PaperRoute, String)> = Vec::new();
+            for h in web.iter().flat_map(|(_, hits)| hits) {
+                let Some(route) = crate::scholar::paper_route(&h.url) else {
+                    continue;
+                };
+                let url = match &route {
+                    crate::scholar::PaperRoute::Id(u) => u.clone(),
+                    crate::scholar::PaperRoute::Title => h.url.clone(),
+                };
+                if routes.iter().any(|(u, ..)| *u == url) {
+                    continue;
+                }
+                if route == crate::scholar::PaperRoute::Title {
+                    if title_left == 0 || crate::scholar::is_file_name_title(&h.title) {
+                        continue;
+                    }
+                    title_left -= 1;
+                }
+                routes.push((url, route, h.title.clone()));
+            }
+            let resolved = futures::future::join_all(routes.iter().map(|(url, route, title)| {
+                let title = match route {
+                    crate::scholar::PaperRoute::Id(_) => "",
+                    crate::scholar::PaperRoute::Title => title.as_str(),
+                };
+                self.scholar.resolve(url, title)
+            }))
+            .await;
+            let web_papers = resolved.iter().flatten().count();
+            let mut named_found = 0usize;
+            if !named.is_empty() {
+                let found = futures::future::join_all(
+                    named
+                        .iter()
+                        .map(|(title, _)| self.scholar.resolve("", title)),
+                )
+                .await;
+                for ((_, year), meta) in named.iter().zip(found) {
+                    let Some(meta) = meta.filter(|m| !m.title.is_empty()) else {
+                        continue;
+                    };
+                    if named_paper_plausible(*year, meta.year) {
+                        named_found += 1;
+                        let link = meta.landing_url.clone().unwrap_or_default();
+                        cands.push(PaperCandidate { meta, link });
+                    }
+                }
+            }
+            for ((url, ..), meta) in routes.iter().zip(resolved) {
+                // A status-only record (Crossref answered, OpenAlex did not) names no work.
+                if let Some(meta) = meta.filter(|m| !m.title.is_empty()) {
+                    cands.push(PaperCandidate {
+                        meta,
+                        link: url.clone(),
+                    });
+                }
+            }
+            let (mut admitted_now, contradicted, off_topic) = self
+                .admit_candidates(mission, &plan, cands, &mut run, report)
+                .await;
+            for (i, &(q, sort, page)) in slots.iter().enumerate() {
+                let (n, ids) = &slot_works[i];
+                let admitted = ids
+                    .iter()
+                    .filter(|id| run.admitted_ids.contains(*id))
+                    .count();
+                cursor.record(q, sort, page, *n, admitted);
+            }
+
+            // A working paper or preprint near the top gives way to its
+            // published version when OpenAlex holds it as a separate work.
+            let mut ranked: Vec<(&String, &Record)> = run.store.iter().collect();
+            ranked.sort_by(|a, b| record_order(a.1, b.1, mission, RecordOrder::Papers));
+            let listed = mission
+                .target_count
+                .unwrap_or(self.t().academic_list_default);
+            let unpublished: Vec<(String, String, Option<u32>, Option<String>)> = ranked
+                .into_iter()
+                .take(listed)
+                .filter(|(k, r)| {
+                    !version_tried.contains(*k)
+                        && r.paper.as_ref().is_some_and(|p| p.published == Some(false))
+                })
+                .filter_map(|(k, r)| {
+                    let p = r.paper.as_ref()?;
+                    Some((k.clone(), p.title.clone(), p.year, p.openalex_id.clone()))
+                })
+                .take(versions_left)
+                .collect();
+            versions_left -= unpublished.len();
+            version_tried.extend(unpublished.iter().map(|(k, ..)| k.clone()));
+            if !unpublished.is_empty() {
+                let found =
+                    futures::future::join_all(unpublished.iter().map(|(_, title, year, id)| {
+                        self.scholar.published_version(title, *year, id.as_deref())
+                    }))
+                    .await;
+                let versions: Vec<PaperCandidate> = found
+                    .into_iter()
+                    .flatten()
+                    .map(|(meta, link)| PaperCandidate { meta, link })
+                    .collect();
+                tracing::info!(
+                    asked = unpublished.len(),
+                    found = versions.len(),
+                    "published versions of working papers"
+                );
+                let (n, ..) = self
+                    .admit_candidates(mission, &plan, versions, &mut run, report)
+                    .await;
+                admitted_now += n;
+            }
+            tracing::info!(
+                round,
+                openalex_pages = slots.len(),
+                web_papers,
+                named = named.len(),
+                named_found,
+                judged = run.judged,
+                admitted = admitted_now,
+                contradicted,
+                off_topic,
+                total = run.store.len(),
+                "paper list round"
+            );
+
+            if !extra_fields.is_empty() {
+                let todo: Vec<String> = run
+                    .store
+                    .iter()
+                    .filter(|(k, r)| {
+                        !abstract_tried.contains(*k)
+                            && extra_fields
+                                .iter()
+                                .any(|f| r.fields.get(f).is_none_or(|v| v.trim().is_empty()))
+                            && r.constraint_status.iter().all(|v| v.is_satisfied())
+                            && !r.topic_unverified
+                    })
+                    .map(|(k, _)| k.clone())
+                    .take(ABSTRACT_FILLS_PER_ROUND)
+                    .collect();
+                abstract_tried.extend(todo.iter().cloned());
+                let extra_fields = &extra_fields;
+                let store = &run.store;
+                let filled = futures::future::join_all(
+                    todo.iter()
+                        .filter_map(|k| store.get(k).map(|r| (k, r)))
+                        .map(|(k, r)| async move {
+                            (
+                                k.clone(),
+                                self.fields_from_abstract(mission, r, extra_fields).await,
+                            )
+                        }),
+                )
+                .await;
+                for (k, vals) in filled {
+                    let Some(r) = run.store.get_mut(&k) else {
+                        continue;
+                    };
+                    for (f, v, g) in vals {
+                        r.fields.insert(f.clone(), v);
+                        r.provenance.insert(
+                            f,
+                            FieldSource {
+                                source_url: r.source_url.clone(),
+                                grounding: g,
+                            },
+                        );
+                    }
+                }
+            }
+
+            let complete_now = complete_count(&run.store, mission);
+            let gained = complete_now.saturating_sub(complete_before);
+            report.stats.entities_discovered = run.store.len();
+            self.emit_progress(
+                "round-complete",
+                Some(round),
+                format!(
+                    "round {round}: {admitted_now} paper(s) admitted, {complete_now} complete, {} \
+                     total",
+                    run.store.len()
+                ),
+                report.stats.pages_fetched,
+                run.store.len(),
+            );
+            if mission.satisfied_by(complete_now) {
+                stop = "the list reached its target of complete papers";
+                break;
+            }
+            let exhausted_now = cursor.exhausted() || !self.scholar.budget.can_search();
+            history.push(RoundSnapshot {
+                round,
+                found: run.store.len(),
+                complete: complete_now,
+                filled: filled_values(&run.store, mission),
+                starved: false,
+                untried: 0,
+            });
+            if self.auto {
+                let pool = PaperPool {
+                    judged: run.judged,
+                    admitted: run.store.len(),
+                    admitted_last_round: admitted_now,
+                    openalex_pages: oa_pages,
+                    openalex_searches_left: cap.saturating_sub(self.scholar.budget.searches()),
+                    exhausted: exhausted_now,
+                };
+                if let Some(s) = self
+                    .timed(
+                        "9b steer (Jev)",
+                        self.steer(
+                            mission,
+                            round,
+                            &run.store,
+                            gained,
+                            barren_rounds,
+                            &history,
+                            Some(pool),
+                        ),
+                    )
+                    .await
+                {
+                    tracing::info!(
+                        satisfied = s.satisfied,
+                        exhausted = s.exhausted,
+                        bottleneck = %s.bottleneck,
+                        "paper list steer"
+                    );
+                    report.notes.push(format!(
+                        "Round {round}: steer satisfied={:.2} exhausted={:.2} bottleneck={}",
+                        s.satisfied, s.exhausted, s.bottleneck
+                    ));
+                    if s.satisfied >= 0.7 {
+                        auto_satisfied = true;
+                        stop = "Jev judged the list satisfied";
+                        break;
+                    }
+                    if s.exhausted >= 0.7 {
+                        stop = "Jev judged the candidate papers exhausted";
+                        break;
+                    }
+                    // Off-topic or out-of-bounds works: the query, not its
+                    // depth, is wrong; the next candidate query is read.
+                    if s.bottleneck == "wrong_entities" {
+                        cursor.skip_query();
+                    }
+                }
+            }
+            if exhausted_now {
+                stop = "every OpenAlex query and page this run could read was read";
+                break;
+            }
+            if gained == 0 {
+                barren_rounds += 1;
+                if barren_rounds >= self.t().max_barren_rounds {
+                    stop = "several rounds added no complete paper";
+                    break;
+                }
+            } else {
+                barren_rounds = 0;
+            }
+            if round == self.t().max_rounds {
+                hit_round_ceiling = gained > 0;
+            }
+        }
+        self.fetcher.set_policy(None);
+
+        let judged = run.judged;
+        let mut records: Vec<Record> = run.store.into_values().collect();
+        let complete_final = records.iter().filter(|r| is_complete(r, mission)).count();
+        rank_records(&mut records, mission, RecordOrder::Papers);
+        report.notes.push(paper_stop_note(stop));
+        if implied_target && let Some(t) = mission.target_count {
+            records.truncate(t);
+            report.notes.push(implied_target_note(records.len()));
+        }
+        let complete_listed = records.iter().filter(|r| is_complete(r, mission)).count();
+        for (j, n) in run.contradicted_by.iter().enumerate() {
+            if let Some(note) = rejected_constraint_note(&mission.constraints[j], *n, judged) {
+                report.notes.push(note);
+            }
+        }
+        if report.stats.retracted_excluded > 0 {
+            report.notes.push(format!(
+                "{} retracted paper(s) left out of the list.",
+                report.stats.retracted_excluded
+            ));
+        }
+        if report.stats.off_topic_papers > 0 {
+            report.notes.push(format!(
+                "{} candidate work(s) left out: judged off the requested topic.",
+                report.stats.off_topic_papers
+            ));
+        }
+        if run.out_of_dates > 0 {
+            report.notes.push(format!(
+                "{} candidate work(s) left out: their publication year is outside the \
+                 requested dates.",
+                run.out_of_dates
+            ));
+        }
+        if run.not_publications > 0 {
+            report.notes.push(format!(
+                "{} candidate record(s) left out: datasets, errata or other records that are \
+                 no publication.",
+                run.not_publications
+            ));
+        }
+        report.stats.entities_discovered = records.len();
+        report.sources = records
+            .iter()
+            .map(|r| r.source_url.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        report.outcome = if records.is_empty() {
+            Outcome::Empty
+        } else if mission.satisfied_by(complete_final) || auto_satisfied {
+            Outcome::Complete
+        } else if hit_round_ceiling {
+            Outcome::Truncated
+        } else {
+            Outcome::Partial
+        };
+        if let (Some(target), Outcome::Partial, false) =
+            (mission.target_count, report.outcome, implied_target)
+        {
+            report.notes.push(format!(
+                "Asked for {target}; {complete_final} of the {} found meet every requirement. \
+                 The other rows are listed with their status (what is missing or unverified).",
+                records.len()
+            ));
+        }
+        report.stats.records_found = records.len();
+        report.stats.records_complete = complete_listed;
+        report.records = records;
+        Ok(())
+    }
+
+    /// Candidate works into the list, one judgment per paper: non-publications,
+    /// out-of-date and retracted works leave before any ask, then the metadata
+    /// screen and Jev's judgment. Returns (admitted, contradicted, off topic).
+    async fn admit_candidates(
+        &self,
+        mission: &Mission,
+        plan: &ScholarlyPlan,
+        cands: Vec<PaperCandidate>,
+        run: &mut PaperRun,
+        report: &mut ScoutReport,
+    ) -> (usize, usize, usize) {
+        let mut fresh: Vec<PaperCandidate> = Vec::new();
+        for c in cands {
+            let keys = crate::scholar::work_keys(&c.meta);
+            if keys.is_empty() || keys.iter().any(|k| run.seen.contains(k)) {
+                continue;
+            }
+            run.seen.extend(keys);
+            if crate::scholar::NOT_PUBLICATIONS.contains(&c.meta.work_type.as_str()) {
+                run.not_publications += 1;
+                continue;
+            }
+            // The year bound is the record's, in code: round 2 accepted
+            // Kilian 1992 as "since 2013" from a survey's sentence.
+            if crate::scholar::outside_date_bounds(
+                c.meta.year,
+                plan.after_date.as_deref(),
+                plan.before_date.as_deref(),
+            ) {
+                run.out_of_dates += 1;
+                continue;
+            }
+            if !mission.wants_retracted && c.meta.retraction == Some(Retraction::Retracted) {
+                report.stats.retracted_excluded += 1;
+                continue;
+            }
+            fresh.push(c);
+        }
+        let metas: Vec<PaperMeta> = fresh.iter().map(|c| c.meta.clone()).collect();
+        let passed = self.screen_metadata(&metas).await;
+        let mut recs: Vec<(String, Record)> = Vec::new();
+        for (c, ok) in fresh.into_iter().zip(passed) {
+            if !ok {
+                report.stats.quarantined += 1;
+                continue;
+            }
+            let key = crate::scholar::normalize_work_title(&c.meta.title);
+            if key.is_empty() {
+                continue;
+            }
+            let mut rec = Record {
+                source_url: c
+                    .meta
+                    .openalex_id
+                    .as_ref()
+                    .map(|id| format!("https://openalex.org/{id}"))
+                    .unwrap_or_else(|| c.link.clone()),
+                source_title: Some(c.meta.title.clone()),
+                grounding: 1.0,
+                ..Default::default()
+            };
+            fill_paper_record(&mut rec, &c.meta, &c.link);
+            recs.push((key, rec));
+        }
+        run.judged += recs.len();
+        let (contradicted, off_topic, by) = self
+            .timed("3c judge works", self.judge_works(mission, &mut recs))
+            .await;
+        for (j, n) in by.into_iter().enumerate() {
+            if let Some(t) = run.contradicted_by.get_mut(j) {
+                *t += n;
+            }
+        }
+        report.stats.excluded_contradicted += contradicted;
+        report.stats.off_topic_papers += off_topic;
+        report.stats.papers_resolved += recs.len();
+        let admitted = recs.len();
+        for (key, rec) in recs {
+            if let Some(id) = rec.paper.as_ref().and_then(|p| p.openalex_id.clone()) {
+                run.admitted_ids.insert(id);
+            }
+            admit_paper(&mut run.store, key, rec);
+        }
+        (admitted, contradicted, off_topic)
+    }
+
+    /// A paper list's other requested fields ("main finding") from the work's
+    /// screened abstract alone: one extraction, then Jev grounds each value
+    /// against that abstract. No abstract, or no grounded value: left empty.
+    async fn fields_from_abstract(
+        &self,
+        mission: &Mission,
+        rec: &Record,
+        fields: &[String],
+    ) -> Vec<(String, String, f64)> {
+        let Some(meta) = &rec.paper else {
+            return Vec::new();
+        };
+        let abs = truncate(&meta.abstract_text, WORK_ABSTRACT_CHARS);
+        if abs.trim().is_empty() {
+            return Vec::new();
+        }
+        let passage = format!(
+            "Title: {}\nAuthors: {}\nYear: {}\nVenue: {}\n\nAbstract: {abs}",
+            meta.title,
+            crate::scholar::authors_line(meta),
+            rec.get("year"),
+            rec.get("venue"),
+        );
+        let mut m = mission.clone();
+        m.entity_field = "title".into();
+        m.fields = std::iter::once("title".to_string())
+            .chain(fields.iter().cloned())
+            .collect();
+        m.constraints.clear();
+        m.constraint_glosses.clear();
+        m.determination_fields.clear();
+        let Ok(found) = self.extract_records(&m, &passage).await else {
+            return Vec::new();
+        };
+        let Some(first) = found.into_iter().next() else {
+            return Vec::new();
+        };
+        let floor = self.t().grounding_floor;
+        let grounded = self
+            .ground_records(&m, &passage, &meta.title, vec![first])
+            .await;
+        let Some(g) = grounded.into_iter().next() else {
+            return Vec::new();
+        };
+        if g.entity_grounding < floor {
+            return Vec::new();
+        }
+        fields
+            .iter()
+            .filter_map(|f| {
+                let v = g.fields.get(f)?.trim().to_string();
+                let p = *g.per_field_grounding.get(f)?;
+                (!v.is_empty() && p >= floor).then(|| (f.clone(), v, p))
+            })
+            .collect()
+    }
+}
+
+/// Records whose other fields are read from abstracts per round: one
+/// extraction and one Jev request each.
+const ABSTRACT_FILLS_PER_ROUND: usize = 30;
+
+/// Web results per query on a paper list: only hits with a paper id or on a
+/// scholarly host become candidates, so a deeper page is cheap to scan.
+const PAPER_WEB_RESULTS: usize = 15;
+
+/// A criterion that rejected at least half of the works judged (and five or
+/// more) is reported as a failed check, not left to read as an empty result.
+fn rejected_constraint_note(constraint: &str, rejected: usize, judged: usize) -> Option<String> {
+    (rejected >= 5 && rejected * 2 >= judged).then(|| {
+        format!(
+            "The criterion \"{constraint}\" rejected {rejected} of the {judged} works judged; if \
+             the list looks short, that check may be stricter than intended."
+        )
+    })
 }
 
 /// What the network phase of a round produced, ready for verification.
@@ -11663,33 +12496,41 @@ impl Scout {
     /// wanted? A failed ask is `false` for both. A paper list's fields are
     /// folded into the paper fields here, before enrich templates are written.
     async fn judge_paper_list(&self, m: &mut Mission) {
+        let mut qs: Vec<(String, Value)> = vec![
+            (
+                "paper".into(),
+                noul(
+                    "Is each item `request` asks for a scholarly publication \
+                     (paper, article, study, preprint, thesis, book chapter)?",
+                    "Every requested item is a publication.",
+                    "The items are something else: people, organisations, \
+                     products, datasets, events.",
+                ),
+            ),
+            (
+                "retracted".into(),
+                noul(
+                    "Does `request` ask for retracted papers to be included or listed?",
+                    "It asks for retracted papers, or for them to be listed too.",
+                    "It does not, or it asks to exclude them.",
+                ),
+            ),
+        ];
+        qs.extend(
+            (0..m.constraints.len()).map(|j| (format!("s{j}"), subject_constraint_question(j))),
+        );
+        let state = json!({
+            "request": m.query,
+            "entity_type": m.entity_type,
+            "topic": m.topic,
+            "constraints": m.constraints.iter().enumerate()
+                .map(|(j, c)| (format!("c{j}"), Value::String(c.clone())))
+                .collect::<serde_json::Map<String, Value>>(),
+        });
         let answers = self
             .timed(
                 "1c paper list (Jev)",
-                self.jev.ask(
-                    json!({"request": m.query, "entity_type": m.entity_type}),
-                    crate::typesafe::questions(vec![
-                        (
-                            "paper".into(),
-                            noul(
-                                "Is each item `request` asks for a scholarly publication \
-                                 (paper, article, study, preprint, thesis, book chapter)?",
-                                "Every requested item is a publication.",
-                                "The items are something else: people, organisations, \
-                                 products, datasets, events.",
-                            ),
-                        ),
-                        (
-                            "retracted".into(),
-                            noul(
-                                "Does `request` ask for retracted papers to be included or \
-                                 listed?",
-                                "It asks for retracted papers, or for them to be listed too.",
-                                "It does not, or it asks to exclude them.",
-                            ),
-                        ),
-                    ]),
-                ),
+                self.jev.ask(state, crate::typesafe::questions(qs)),
             )
             .await;
         let held = |id: &str| {
@@ -11700,86 +12541,42 @@ impl Scout {
         m.paper_list = held("paper");
         m.wants_retracted = m.paper_list && held("retracted");
         if m.paper_list {
+            // The token rule nominates, Jev decides: L2's venue and date
+            // criteria were read as "subject" once (2026-12-12).
+            m.subject_constraints = m
+                .constraints
+                .iter()
+                .enumerate()
+                .map(|(j, c)| carries_constraint(&m.topic, c) && held(&format!("s{j}")))
+                .collect();
             m.fields = fold_paper_fields(&m.fields);
             m.entity_field = "title".into();
-            tracing::info!(fields = ?m.fields, wants_retracted = m.wants_retracted, "paper list");
+            tracing::info!(
+                fields = ?m.fields,
+                wants_retracted = m.wants_retracted,
+                subject_constraints = ?m.subject_constraints,
+                "paper list"
+            );
         }
-    }
-
-    /// One page of OpenAlex works as candidate records: metadata screened,
-    /// retraction checked, topic and constraints judged per work. Returns the
-    /// keyed records and the works withheld, contradicted and off topic.
-    async fn openalex_records(
-        &self,
-        mission: &Mission,
-        query: &str,
-        after_date: Option<&str>,
-        page: u32,
-    ) -> (Vec<(String, Record)>, usize, usize, usize) {
-        let Some((_, works)) = self.scholar.search(query, None, after_date, page, 25).await else {
-            return (Vec::new(), 0, 0, 0);
-        };
-        let metas: Vec<PaperMeta> = works.iter().map(crate::scholar::work_meta).collect();
-        let passed = self.screen_metadata(&metas).await;
-        let mut out: Vec<(String, Record)> = Vec::new();
-        let passing: Vec<&crate::scholar::Work> = works
-            .iter()
-            .zip(&passed)
-            .filter(|(_, ok)| **ok)
-            .map(|(w, _)| w)
-            .collect();
-        let withheld = works.len() - passing.len();
-        let completed = futures::future::join_all(passing.iter().map(|w| async move {
-            let link = w.link().unwrap_or_default();
-            (self.scholar.complete(&link, w).await, link)
-        }))
-        .await;
-        for (meta, link) in completed {
-            let key = normalize_entity(&meta.title);
-            if key.is_empty() {
-                continue;
-            }
-            let mut rec = Record {
-                source_url: meta
-                    .openalex_id
-                    .as_ref()
-                    .map(|id| format!("https://openalex.org/{id}"))
-                    .unwrap_or_default(),
-                source_title: Some(meta.title.clone()),
-                grounding: 1.0,
-                ..Default::default()
-            };
-            fill_paper_record(&mut rec, &meta, &link);
-            out.push((key, rec));
-        }
-        let (contradicted, off_topic) = self.judge_works(mission, &mut out).await;
-        tracing::info!(
-            query,
-            page,
-            records = out.len(),
-            withheld,
-            contradicted,
-            off_topic,
-            "openalex records"
-        );
-        (out, withheld, contradicted, off_topic)
     }
 
     /// Jev's per-work topic noul and five-way constraint checks, asked together.
     /// Off-topic and contradicted works leave; a failed ask leaves the work
-    /// unverified. Returns (contradicted, off topic).
+    /// unverified. Returns (contradicted, off topic, contradictions per
+    /// constraint).
     async fn judge_works(
         &self,
         mission: &Mission,
         recs: &mut Vec<(String, Record)>,
-    ) -> (usize, usize) {
+    ) -> (usize, usize, Vec<usize>) {
         if recs.is_empty() {
-            return (0, 0);
+            return (0, 0, vec![0; mission.constraints.len()]);
         }
         let topic = goal_topic(mission);
+        let is_subject = |j: usize| mission.subject_constraints.get(j) == Some(&true);
         let questions_of = |r: usize| -> Vec<(String, Value)> {
             let rec = &recs[r].1;
-            let facts = PAPER_FIELDS
+            let mut facts: Vec<String> = PAPER_FIELDS
                 .iter()
                 .filter_map(|f| {
                     rec.fields
@@ -11787,8 +12584,11 @@ impl Scout {
                         .filter(|v| !v.is_empty())
                         .map(|v| format!("{f}={v}"))
                 })
-                .collect::<Vec<_>>()
-                .join("; ");
+                .collect();
+            facts.extend(retraction_fact(
+                rec.paper.as_ref().and_then(|p| p.retraction),
+            ));
+            let facts = facts.join("; ");
             let abs = rec
                 .paper
                 .as_ref()
@@ -11799,6 +12599,9 @@ impl Scout {
                 work_topic_question(topic, rec.get("title"), abs),
             )];
             for (j, c) in mission.constraints.iter().enumerate() {
+                if is_subject(j) {
+                    continue;
+                }
                 let gloss = mission
                     .constraint_glosses
                     .get(j)
@@ -11813,7 +12616,10 @@ impl Scout {
         };
         let questions_of = &questions_of;
         // A work's topic and constraint questions share a request.
-        let per_work = 1 + mission.constraints.len();
+        let per_work = 1
+            + (0..mission.constraints.len())
+                .filter(|&j| !is_subject(j))
+                .count();
         let works_per_request = (WORK_CONSTRAINT_BATCH / per_work).max(1);
         let state = json!({
             "today": &self.today,
@@ -11859,8 +12665,12 @@ impl Scout {
         }
         let mut contradicted: HashSet<usize> = HashSet::new();
         let mut off_topic: HashSet<usize> = HashSet::new();
+        let mut contradicted_by = vec![0usize; mission.constraints.len()];
         for (r, (_, rec)) in recs.iter_mut().enumerate() {
-            match work_topic(answers.get(&format!("t{r}")).map(|(_, _, p)| *p)) {
+            let topic_p = answers.get(&format!("t{r}")).map(|(_, _, p)| *p);
+            rec.relevance = topic_p;
+            let topic_verdict = work_topic(topic_p);
+            match topic_verdict {
                 WorkTopic::On => rec.topic_unverified = false,
                 WorkTopic::Off => {
                     off_topic.insert(r);
@@ -11873,17 +12683,30 @@ impl Scout {
             rec.constraint_status = Vec::with_capacity(mission.constraints.len());
             let mut support: f64 = 1.0;
             for j in 0..mission.constraints.len() {
-                let (verdict, p) = answers
-                    .get(&format!("c{r}_{j}"))
-                    .map(|(c, p, _)| (ConstraintVerdict::from_choice(c), *p))
-                    .unwrap_or((ConstraintVerdict::NotAddressed, 0.0));
-                if verdict == ConstraintVerdict::Contradicts {
+                let (verdict, p) = if is_subject(j) {
+                    (subject_verdict(topic_verdict), topic_p.unwrap_or(0.0))
+                } else {
+                    answers
+                        .get(&format!("c{r}_{j}"))
+                        .map(|(c, p, _)| (ConstraintVerdict::from_choice(c), *p))
+                        .unwrap_or((ConstraintVerdict::NotAddressed, 0.0))
+                };
+                if verdict == ConstraintVerdict::Contradicts && !is_subject(j) {
                     contradicted.insert(r);
+                    if let Some(n) = contradicted_by.get_mut(j) {
+                        *n += 1;
+                    }
                 }
                 rec.constraint_status.push(verdict);
                 support = support.min(p);
             }
             rec.constraint_support = support;
+            tracing::debug!(
+                title = rec.get("title"),
+                topic = ?topic_p,
+                constraints = ?rec.constraint_status,
+                "work judged"
+            );
         }
         let mut idx = 0;
         recs.retain(|_| {
@@ -11895,72 +12718,8 @@ impl Scout {
         (
             contradicted.len(),
             off_topic.difference(&contradicted).count(),
+            contradicted_by,
         )
-    }
-
-    /// Resolve page records of a paper list to works: by their link (bound
-    /// by title), else by exact title. Each record is tried once.
-    async fn resolve_paper_records(
-        &self,
-        store: &mut BTreeMap<String, Record>,
-        tried: &mut HashSet<String>,
-        title_searches_left: &mut usize,
-        stats: &mut Stats,
-    ) {
-        let todo: Vec<(String, String, String)> = store
-            .iter()
-            .filter(|(k, r)| r.paper.is_none() && !tried.contains(*k))
-            .map(|(k, r)| {
-                (
-                    k.clone(),
-                    paper_link(r.get("link")),
-                    r.get("title").to_string(),
-                )
-            })
-            // Id lookups are free; the title route only while its share lasts.
-            .filter(|(_, link, _)| {
-                if crate::scholar::ids_from_url(link).any() {
-                    return true;
-                }
-                if *title_searches_left == 0 {
-                    return false;
-                }
-                *title_searches_left -= 1;
-                true
-            })
-            .collect();
-        if todo.is_empty() {
-            return;
-        }
-        tried.extend(todo.iter().map(|(k, ..)| k.clone()));
-        let found = futures::future::join_all(todo.iter().map(|(_, link, title)| async move {
-            if crate::scholar::ids_from_url(link).any() {
-                self.scholar.resolve(link, "").await.map(|m| (m, true))
-            } else {
-                self.scholar.resolve(link, title).await.map(|m| (m, false))
-            }
-        }))
-        .await;
-        let metas: Vec<PaperMeta> = found.iter().flatten().map(|(m, _)| m.clone()).collect();
-        self.screen_metadata(&metas).await;
-        for ((key, link, title), hit) in todo.into_iter().zip(found) {
-            let Some((meta, by_id)) = hit else { continue };
-            // A status-only record (Crossref answered, OpenAlex did not) names no work.
-            if meta.title.is_empty() {
-                continue;
-            }
-            if by_id && !crate::scholar::page_title_names(&title, &meta.title) {
-                stats.papers_mismatched += 1;
-                continue;
-            }
-            if self.scholar.screen_verdict(&meta) != Some(true) {
-                stats.quarantined += 1;
-                continue;
-            }
-            if let Some(rec) = store.get_mut(&key) {
-                fill_paper_record(rec, &meta, &link);
-            }
-        }
     }
 
     /// Is this url a paper: a paper id or PDF in it, or a work this run knows?
@@ -13252,7 +14011,7 @@ impl Scout {
         gained: usize,
         barren_rounds: usize,
         history: &[RoundSnapshot],
-        paper: Option<PaperResolution>,
+        pool: Option<PaperPool>,
     ) -> Option<Steer> {
         // Compact state: totals, small histograms, up to 8 sample rows.
         let found_entities = store.len();
@@ -13313,9 +14072,9 @@ impl Scout {
             "top_domains": top_domains,
             "sample": sample,
         });
-        if let Some(p) = paper {
-            state["paper_resolution"] = json!(p);
-            state["paper_resolution_note"] = json!(PAPER_RESOLUTION_NOTE);
+        if let Some(p) = pool {
+            state["paper_pool"] = json!(p);
+            state["paper_pool_note"] = json!(PAPER_POOL_NOTE);
         }
 
         let qs = vec![
@@ -22510,6 +23269,81 @@ mod tests {
         assert!(p.contains("hostnames only"));
         let list = scholarly_plan_prompt("x", "2026-12-12", true);
         assert!(list.contains("domains: an empty list."));
+        // Only a list asks for the upper bound and the publication types.
+        assert!(list.contains("before_date") && list.contains("publication_types"));
+        assert!(!p.contains("before_date") && !p.contains("publication_types"));
+        assert!(p.ends_with("no instruction words."));
+        assert!(list.contains("landmark_papers") && !p.contains("landmark_papers"));
+    }
+
+    #[test]
+    fn a_named_paper_counts_only_with_a_plausible_year_and_subjects_are_nominated_by_words() {
+        assert!(named_paper_plausible(Some(2016), Some(2016)));
+        assert!(named_paper_plausible(Some(2018), Some(2019)));
+        assert!(!named_paper_plausible(Some(2019), Some(1974)));
+        assert!(!named_paper_plausible(Some(2019), None));
+        assert!(named_paper_plausible(None, Some(1974)));
+        // L5's restated subject is nominated; L2's venue and dates never are.
+        let l5 = "academic papers on difference-in-differences with staggered treatment \
+                  adoption and heterogeneous treatment effects";
+        assert!(carries_constraint(
+            l5,
+            "focuses on heterogeneous treatment effects"
+        ));
+        assert!(carries_constraint(
+            l5,
+            "focuses on difference-in-differences with staggered treatment adoption"
+        ));
+        let l2 = "landmark papers introducing pre-trained Transformer language models";
+        assert!(!carries_constraint(
+            l2,
+            "published at NeurIPS, ICLR, ACL or NAACL"
+        ));
+        assert!(!carries_constraint(l2, "published between 2017 and 2020"));
+    }
+
+    #[test]
+    fn a_lists_openalex_query_drops_the_requests_framing_words() {
+        assert_eq!(
+            list_query("landmark papers introducing pre-trained Transformer language models"),
+            "pre-trained Transformer language models"
+        );
+        assert_eq!(
+            list_query("academic papers on difference-in-differences with staggered adoption"),
+            "difference-in-differences with staggered adoption"
+        );
+        assert_eq!(list_query("relevant papers"), "");
+    }
+
+    #[test]
+    fn a_paper_lists_openalex_filter_carries_only_confirmed_bounds_and_types() {
+        assert_eq!(ScholarlyPlan::default().list_filter(), None);
+        let plan = ScholarlyPlan {
+            before_date: Some("2020-12-31".into()),
+            work_types: vec!["article".into(), "conference-paper".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            plan.list_filter().as_deref(),
+            Some("to_publication_date:2020-12-31,type:article|conference-paper")
+        );
+        assert_eq!(
+            crate::scholar::normalize_before_date("2020").as_deref(),
+            Some("2020-12-31")
+        );
+        assert_eq!(
+            crate::scholar::normalize_before_date("2020-06-30").as_deref(),
+            Some("2020-06-30")
+        );
+        assert_eq!(crate::scholar::normalize_before_date("soon"), None);
+        let raw: Vec<String> = ["Article", "proceedings-article", "thesis", "article"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            crate::scholar::list_work_types(&raw),
+            ["article", "conference-paper"]
+        );
     }
 
     #[test]
@@ -22704,10 +23538,17 @@ mod tests {
             ("number_of_citations", "citations"),
             ("cited_by", "citations"),
             ("lead_author", "authors"),
+            // Round 2's compounds, which no row could fill.
+            ("doi_or_eprint_link", "link"),
+            ("doi_or_arxiv_link", "link"),
+            ("is_preprint", "preprint"),
+            ("first_author_or_trial_group", "authors"),
+            ("journal_name", "venue"),
         ] {
             assert_eq!(paper_field_for(f), Some(want), "{f}");
         }
         assert_eq!(paper_field_for("main_finding"), None);
+        assert_eq!(paper_field_for("trial_group"), None);
         // Nothing is duplicated when the classifier already used the names.
         let same: Vec<String> = PAPER_FIELDS.iter().map(|s| s.to_string()).collect();
         assert_eq!(fold_paper_fields(&same), same);
@@ -22720,7 +23561,9 @@ mod tests {
             authors: vec!["A".into(), "B".into(), "C".into()],
             more_authors: true,
             year: Some(2017),
-            venue: Some("NeurIPS".into()),
+            venue: Some("Zurich Open Repository".into()),
+            list_venue: Some("NeurIPS".into()),
+            published: Some(true),
             doi: Some("10.48550/arxiv.1706.03762".into()),
             openalex_id: Some("W2626778328".into()),
             cited_by: Some(131_834),
@@ -22736,8 +23579,10 @@ mod tests {
             ("2017", "131834")
         );
         assert_eq!(v["preprint"], "no");
-        meta.label = "preprint".into();
-        meta.venue = None;
+        // The list's venue, never the primary location's repository.
+        assert_eq!(v["venue"], "NeurIPS");
+        meta.published = Some(false);
+        meta.list_venue = None;
         meta.doi = None;
         let v: BTreeMap<&str, String> = paper_values(&meta, "https://eprint.iacr.org/2019/953")
             .into_iter()
@@ -22745,8 +23590,8 @@ mod tests {
         assert_eq!(v["preprint"], "yes");
         assert_eq!(v["venue"], "unknown");
         assert_eq!(v["link"], "https://eprint.iacr.org/2019/953");
-        meta.label = "preprint copy of a paper published in NeurIPS (2017)".into();
-        assert_eq!(paper_values(&meta, "")[6].1, "copy");
+        meta.published = None;
+        assert_eq!(paper_values(&meta, "")[6].1, "unknown");
 
         let mut rec = Record::default();
         fill_paper_record(&mut rec, &meta, "https://eprint.iacr.org/2019/953");
@@ -22762,35 +23607,178 @@ mod tests {
     }
 
     #[test]
-    fn records_of_one_work_merge_and_different_works_never_do() {
-        let work = |id: &str| PaperMeta {
-            title: "t".into(),
-            openalex_id: Some(id.into()),
-            ..Default::default()
+    fn one_paper_in_two_versions_is_one_row_and_the_reviewed_version_wins() {
+        let version = |id: &str, kind: PaperKind, arxiv: Option<&str>, cites: u64| {
+            let mut r = Record::default();
+            r.paper = Some(PaperMeta {
+                title: "BERT".into(),
+                openalex_id: Some(id.into()),
+                kind,
+                arxiv_id: arxiv.map(str::to_string),
+                cited_by: Some(cites),
+                ..Default::default()
+            });
+            r.constraint_status = vec![ConstraintVerdict::NotAddressed];
+            r.relevance = Some(0.9);
+            r
         };
-        let mut a = Record::default();
-        a.fields.insert("title".into(), "Groth16".into());
-        a.paper = Some(work("W1"));
-        a.constraint_status = vec![ConstraintVerdict::NotAddressed];
-        let mut b = Record::default();
-        b.fields
-            .insert("main_finding".into(), "3 group elements".into());
-        b.paper = Some(work("W1"));
-        b.constraint_status = vec![ConstraintVerdict::Supports];
-        let mut c = Record::default();
-        c.paper = Some(work("W2"));
         let mut store: BTreeMap<String, Record> = BTreeMap::new();
-        store.insert("a".into(), a.clone());
-        store.insert("b".into(), b);
-        store.insert("c".into(), c.clone());
-        assert_eq!(merge_same_works(&mut store), 1);
-        assert_eq!(store.len(), 2);
-        let kept = &store["a"];
-        assert_eq!(kept.constraint_status, vec![ConstraintVerdict::Supports]);
-        assert_eq!(kept.get("main_finding"), "3 group elements");
+        let mut pre = version("W1", PaperKind::Preprint, Some("1810.04805"), 900);
+        pre.constraint_status = vec![ConstraintVerdict::Supports];
+        assert!(admit_paper(&mut store, "bert".into(), pre));
+        let naacl = version("W2", PaperKind::Conference, None, 100);
+        assert!(!admit_paper(&mut store, "bert".into(), naacl));
+        let kept = store["bert"].paper.as_ref().unwrap();
+        assert_eq!(kept.openalex_id.as_deref(), Some("W2"));
+        // The preprint's id is noted on the kept row, its support carried.
+        assert_eq!(kept.arxiv_id.as_deref(), Some("1810.04805"));
+        assert_eq!(
+            store["bert"].constraint_status,
+            [ConstraintVerdict::Supports]
+        );
+        // A later preprint copy never displaces the reviewed version.
+        let again = version("W3", PaperKind::Preprint, Some("1810.04805v2"), 5000);
+        assert!(!admit_paper(&mut store, "bert".into(), again));
+        assert_eq!(
+            store["bert"].paper.as_ref().unwrap().openalex_id.as_deref(),
+            Some("W2")
+        );
+        assert_eq!(store.len(), 1);
+        let a = store["bert"].clone();
+        let mut c = Record::default();
+        c.paper = Some(PaperMeta {
+            openalex_id: Some("W9".into()),
+            ..Default::default()
+        });
         assert!(distinct_works(Some(&a), Some(&c)));
         assert!(!distinct_works(Some(&a), Some(&a)));
         assert!(!distinct_works(Some(&a), Some(&Record::default())));
+    }
+
+    #[test]
+    fn a_subject_constraint_follows_the_topic_and_a_rejecting_one_is_reported() {
+        assert_eq!(subject_verdict(WorkTopic::On), ConstraintVerdict::Supports);
+        assert_eq!(
+            subject_verdict(WorkTopic::Unverified),
+            ConstraintVerdict::NotAddressed
+        );
+        assert_eq!(
+            subject_verdict(WorkTopic::Off),
+            ConstraintVerdict::Contradicts
+        );
+        assert_eq!(retraction_fact(None), None);
+        assert!(
+            retraction_fact(Some(Retraction::Clear))
+                .unwrap()
+                .contains("not retracted")
+        );
+        let q = subject_constraint_question(1).to_string();
+        assert!(q.contains("constraints.c1") && q.contains("`topic` already names"));
+        // L2's venue check rejected 24 of 25: reported, not an empty list.
+        let n =
+            rejected_constraint_note("published at NeurIPS, ICLR, ACL or NAACL", 24, 25).unwrap();
+        assert!(n.contains("rejected 24 of the 25 works judged"));
+        assert_eq!(rejected_constraint_note("x", 4, 4), None);
+        assert_eq!(rejected_constraint_note("x", 5, 30), None);
+        assert_eq!(
+            paper_stop_note("the list reached its target of complete papers"),
+            "Stopped: the list reached its target of complete papers."
+        );
+    }
+
+    #[test]
+    fn a_version_swap_keeps_the_fields_read_from_the_abstract() {
+        let version = |id: &str, published: bool| {
+            let mut r = Record::default();
+            r.fields.insert("title".into(), "Trial".into());
+            r.paper = Some(PaperMeta {
+                title: "Trial".into(),
+                openalex_id: Some(id.into()),
+                published: Some(published),
+                ..Default::default()
+            });
+            r
+        };
+        let mut store: BTreeMap<String, Record> = BTreeMap::new();
+        let mut pre = version("W1", false);
+        pre.fields
+            .insert("main_finding".into(), "no benefit".into());
+        admit_paper(&mut store, "trial".into(), pre);
+        admit_paper(&mut store, "trial".into(), version("W2", true));
+        assert_eq!(
+            store["trial"]
+                .paper
+                .as_ref()
+                .unwrap()
+                .openalex_id
+                .as_deref(),
+            Some("W2")
+        );
+        assert_eq!(store["trial"].get("main_finding"), "no benefit");
+    }
+
+    #[test]
+    fn an_open_ended_paper_list_stops_at_the_default_and_says_so() {
+        assert_eq!(paper_list_target(None, 25), (Some(25), true));
+        assert_eq!(paper_list_target(Some(8), 25), (Some(8), false));
+        assert_eq!(
+            implied_target_note(25),
+            "Listed the 25 most relevant papers; ask for more for a longer list."
+        );
+        assert!(implied_target_note(1).contains("1 most relevant paper;"));
+        let t = Tunables::default();
+        assert_eq!(t.academic_list_default, 25);
+        assert_eq!(t.openalex_list_cap(true), 30);
+        assert_eq!(t.openalex_list_cap(false), 20);
+    }
+
+    #[test]
+    fn openalex_pages_are_read_in_both_orders_until_short_off_topic_or_capped() {
+        let mut c = OaCursor::new(3, 1);
+        assert_eq!(
+            c.slots(),
+            [(1, OaSort::Relevance, 1), (1, OaSort::Citations, 1)]
+        );
+        c.record(1, OaSort::Relevance, 1, 25, 10);
+        // Nothing admitted from the citation order: it has drifted.
+        c.record(1, OaSort::Citations, 1, 25, 0);
+        assert_eq!(c.slots(), [(1, OaSort::Relevance, 2)]);
+        // A short page ends the order, and the query gives way.
+        c.record(1, OaSort::Relevance, 2, 12, 5);
+        assert_eq!(
+            c.slots(),
+            [(0, OaSort::Relevance, 1), (0, OaSort::Citations, 1)]
+        );
+        c.skip_query();
+        assert_eq!(c.slots()[0].0, 2);
+        for p in 1..=OA_MAX_PAGES {
+            c.record(2, OaSort::Citations, p, 25, 3);
+        }
+        assert_eq!(c.slots(), [(2, OaSort::Relevance, 1)]);
+        c.record(2, OaSort::Relevance, 1, 0, 0);
+        assert!(c.exhausted());
+        assert!(c.slots().is_empty());
+        assert!(OaCursor::new(0, 0).exhausted());
+        assert_eq!(OaSort::Citations.param(), Some("cited_by_count:desc"));
+        assert_eq!(OaSort::Relevance.param(), None);
+    }
+
+    #[test]
+    fn steer_sees_the_paper_pool_and_only_abstract_fields_are_extracted() {
+        let pool = PaperPool {
+            judged: 50,
+            admitted: 31,
+            admitted_last_round: 0,
+            openalex_pages: 4,
+            openalex_searches_left: 26,
+            exhausted: true,
+        };
+        let v = serde_json::to_value(pool).unwrap();
+        assert_eq!(v["exhausted"], true);
+        assert!(PAPER_POOL_NOTE.contains("paper_pool.exhausted"));
+        let mut m = mission_with("trials", &[], &["paper_title", "doi", "main_finding"]);
+        m.fields = fold_paper_fields(&m.fields);
+        assert_eq!(abstract_fields(&m), ["main_finding"]);
     }
 
     #[test]
@@ -22846,86 +23834,6 @@ mod tests {
     }
 
     #[test]
-    fn steer_learns_which_unresolved_paper_rows_can_still_resolve() {
-        let row = |link: &str, resolved: bool| {
-            let mut r = Record::default();
-            r.fields.insert("link".into(), link.into());
-            if resolved {
-                r.paper = Some(PaperMeta::default());
-            }
-            r
-        };
-        let mut store: BTreeMap<String, Record> = BTreeMap::new();
-        store.insert("done".into(), row("", true));
-        store.insert("doi".into(), row("10.1109/sp.2013.47", false));
-        store.insert(
-            "arxiv".into(),
-            row("https://arxiv.org/abs/1706.03762", false),
-        );
-        store.insert("t1".into(), row("https://blog.example/post", false));
-        store.insert("t2".into(), row("", false));
-        store.insert("t3".into(), row("", false));
-        let none: HashSet<String> = HashSet::new();
-        let open = paper_resolution(&store, &none, 2, true, true);
-        assert_eq!(
-            (open.awaiting, open.resolvable),
-            (5, 4),
-            "two ids, two of three titles"
-        );
-        assert!(open.title_route_open);
-        // Round 1's state: searches throttled, lookups too; arXiv's own API remains.
-        let shut = paper_resolution(&store, &none, 2, false, false);
-        assert_eq!((shut.awaiting, shut.resolvable), (5, 1));
-        assert!(!shut.title_route_open);
-        // A row already tried never counts again; the title share can be spent.
-        let tried: HashSet<String> = ["doi", "arxiv"].iter().map(|s| s.to_string()).collect();
-        let spent = paper_resolution(&store, &tried, 0, true, true);
-        assert_eq!((spent.awaiting, spent.resolvable), (5, 0));
-        assert!(!spent.title_route_open);
-        assert!(PAPER_RESOLUTION_NOTE.contains("never by searching"));
-
-        let throttled = unresolved_rows_note(325, 300, true).unwrap();
-        assert!(
-            throttled.starts_with("325 row(s)") && throttled.contains("429"),
-            "{throttled}"
-        );
-        let spent = unresolved_rows_note(325, 300, false).unwrap();
-        assert!(
-            spent.starts_with("300 row(s)") && spent.contains("share"),
-            "{spent}"
-        );
-        assert_eq!(unresolved_rows_note(3, 0, false), None);
-        assert_eq!(unresolved_rows_note(0, 0, true), None);
-    }
-
-    #[test]
-    fn a_bare_doi_link_is_looked_up_by_id() {
-        let l = paper_link(" 10.1145/2976749.2978399");
-        assert_eq!(l, "https://doi.org/10.1145/2976749.2978399");
-        assert!(crate::scholar::ids_from_url(&l).any());
-        assert_eq!(paper_link("https://a.example/p"), "https://a.example/p");
-    }
-
-    #[test]
-    fn a_retracted_paper_stays_out_when_a_later_page_lists_it_again() {
-        let mut excluded: HashSet<String> = HashSet::new();
-        let mut store: BTreeMap<String, Record> = BTreeMap::new();
-        let mut gone = Record::default();
-        gone.paper = Some(PaperMeta {
-            title: "GFAJ-1".into(),
-            retraction: Some(Retraction::Retracted),
-            ..Default::default()
-        });
-        store.insert("gfaj".into(), gone);
-        store.insert("ok".into(), Record::default());
-        assert_eq!(exclude_retracted(&mut store, &mut excluded), 1);
-        // Listed again without its work: still out, counted once.
-        store.insert("gfaj".into(), Record::default());
-        assert_eq!(exclude_retracted(&mut store, &mut excluded), 0);
-        assert_eq!(store.keys().collect::<Vec<_>>(), ["ok"]);
-    }
-
-    #[test]
     fn records_rank_complete_first_then_by_grounding_or_citations() {
         let m = mission_with("CRMs", &[], &["name", "email"]);
         let row = |name: &str, email: &str, grounding: f64, cites: &str| {
@@ -22950,6 +23858,30 @@ mod tests {
         assert_eq!(names(&rs), ["high", "low", "bare"]);
         rank_records(&mut rs, &m, RecordOrder::Papers);
         assert_eq!(names(&rs), ["low", "high", "bare"]);
+    }
+
+    #[test]
+    fn a_paper_list_ranks_by_topic_band_then_citations_then_year() {
+        let m = mission_with("papers", &[], &["name"]);
+        let row = |name: &str, rel: f64, cites: &str, year: &str| {
+            let mut r = Record::default();
+            r.fields.insert("name".into(), name.into());
+            r.fields.insert("citations".into(), cites.into());
+            r.fields.insert("year".into(), year.into());
+            r.relevance = Some(rel);
+            r
+        };
+        let mut rs = vec![
+            row("edge", 0.62, "90000", "2019"),
+            row("old", 0.97, "500", "2018"),
+            row("cited", 0.96, "800", "2019"),
+            row("new", 0.99, "500", "2021"),
+            row("bacon", 0.80, "10169", "2021"),
+        ];
+        rank_records(&mut rs, &m, RecordOrder::Papers);
+        let names: Vec<&str> = rs.iter().map(|r| r.get("name")).collect();
+        // 0.75 and up is one band: citations, then the newer year, decide.
+        assert_eq!(names, ["bacon", "cited", "new", "old", "edge"]);
     }
 
     #[test]

@@ -677,6 +677,12 @@ pub struct Tunables {
     /// Without a key they share the IP's daily budget of about 100.
     pub openalex_searches_answer: usize,
     pub openalex_searches_list: usize,
+    /// The list cap when `OPENALEX_API_KEY` is set: the key has its own daily
+    /// budget, and a paper list draws every candidate from OpenAlex searches.
+    pub openalex_searches_list_keyed: usize,
+    /// Rows an open-ended paper list ("the relevant papers on X") stops at:
+    /// round 2 (2026-12-12) ran L5 to 980 rows and the 40-round ceiling.
+    pub academic_list_default: usize,
     /// Chunks read, in order, from a paper on an academic answer run: a
     /// paper's results tables sit past the answer cap's first six chunks.
     pub academic_max_chunks_per_page: usize,
@@ -739,6 +745,8 @@ impl Default for Tunables {
             academic: AcademicMode::Auto,
             openalex_searches_answer: 4,
             openalex_searches_list: 20,
+            openalex_searches_list_keyed: 30,
+            academic_list_default: 25,
             academic_max_chunks_per_page: 20,
         }
     }
@@ -792,6 +800,15 @@ impl Tunables {
                 .max(self.academic_max_chunks_per_page)
         } else {
             self.max_chunks_per_page
+        }
+    }
+
+    /// Billed OpenAlex searches a list run may spend.
+    pub fn openalex_list_cap(&self, keyed: bool) -> usize {
+        if keyed {
+            self.openalex_searches_list_keyed
+        } else {
+            self.openalex_searches_list
         }
     }
 }
