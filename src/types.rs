@@ -904,7 +904,7 @@ fn strip_trailing_parenthetical(s: &str) -> String {
 }
 
 /// Replace accented and special characters with their ASCII base equivalents.
-fn strip_accents(s: &str) -> String {
+pub(crate) fn strip_accents(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
