@@ -600,6 +600,121 @@ pub const ANSWER_PAGE_TIMEOUT: Duration = Duration::from_secs(20);
 /// A page that takes longer than this is logged at info.
 const SLOW_PAGE: Duration = Duration::from_secs(10);
 
+/// Whether `url` must not be fetched: not http(s), or a host on this machine
+/// or its network, in any form the URL parser normalises. Pinned URLs, links
+/// and redirects all pass here: their content goes back to the caller.
+pub(crate) fn reject_internal_host(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else {
+        return true;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return true;
+    }
+    match u.host() {
+        None => true,
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            !d.contains('.')
+                || d == "localhost"
+                || [".local", ".internal", ".localhost"]
+                    .iter()
+                    .any(|s| d.ends_with(s))
+        }
+        Some(url::Host::Ipv4(ip)) => internal_v4(ip),
+        Some(url::Host::Ipv6(ip)) => internal_ip(std::net::IpAddr::V6(ip)),
+    }
+}
+
+/// Whether an address is on this machine or its network.
+fn internal_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => internal_v4(v4),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => internal_v4(v4),
+            None => {
+                if let Some(v4) = embedded_v4(v6) {
+                    return internal_v4(v4);
+                }
+                let seg = v6.segments()[0];
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (seg & 0xfe00) == 0xfc00
+                    || (seg & 0xffc0) == 0xfe80
+            }
+        },
+    }
+}
+
+/// The plain-HTTP client's resolver: the system's answers minus internal
+/// addresses, so a public name with an internal record (`127.0.0.1.nip.io`)
+/// is refused on the first request and on every redirect hop.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            let public: Vec<std::net::SocketAddr> =
+                found.filter(|a| !internal_ip(a.ip())).collect();
+            if public.is_empty() {
+                return Err("the name resolves to an internal address".into());
+            }
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Whether `url`'s host name resolves to an internal address (or to none).
+async fn resolves_internal(url: &str) -> bool {
+    let Some(host) = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.domain().map(str::to_string))
+    else {
+        return false;
+    };
+    match tokio::net::lookup_host((host.as_str(), 0)).await {
+        Ok(mut addrs) => addrs.any(|a| internal_ip(a.ip())),
+        Err(_) => false,
+    }
+}
+
+fn internal_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || a == 0
+        || (a == 100 && (64..128).contains(&b))
+        // Protocol assignments, benchmarking, reserved (and broadcast).
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b & 0xfe) == 18)
+        || a >= 240
+}
+
+/// The IPv4 address an IPv6 one carries: NAT64 `64:ff9b::/96`, 6to4
+/// `2002::/16`, or the deprecated IPv4-compatible `::/96`.
+fn embedded_v4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = v6.segments();
+    let (hi, lo) = if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+        (s[6], s[7])
+    } else if s[0] == 0x2002 {
+        (s[1], s[2])
+    } else if s[..6] == [0, 0, 0, 0, 0, 0] && s[6] != 0 {
+        (s[6], s[7])
+    } else {
+        return None;
+    };
+    Some(std::net::Ipv4Addr::new(
+        (hi >> 8) as u8,
+        hi as u8,
+        (lo >> 8) as u8,
+        lo as u8,
+    ))
+}
+
 /// The answer path's fetch limits: the plain-HTTP stage (and each PDF dump)
 /// ends at `http_deadline`; the browser gets `page_timeout` per page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -650,6 +765,8 @@ pub(crate) enum HttpMiss {
     TooLarge,
     /// Neither HTML nor PDF.
     NotText,
+    /// A redirect or a host name led to an internal address.
+    Internal,
 }
 
 /// A plain-HTTP miss and whether the page is a PDF.
@@ -663,7 +780,8 @@ impl Missed {
     /// Whether the browser stage should try the page. A PDF that timed out
     /// mid-body or was too large would be downloaded again, just as slowly.
     pub(crate) fn to_browser(self) -> bool {
-        !(self.pdf && matches!(self.kind, HttpMiss::Timeout | HttpMiss::TooLarge))
+        self.kind != HttpMiss::Internal
+            && !(self.pdf && matches!(self.kind, HttpMiss::Timeout | HttpMiss::TooLarge))
     }
 }
 
@@ -1259,6 +1377,8 @@ pub struct Fetcher {
     bounds: std::sync::RwLock<Option<FetchBounds>>,
     /// Pages given up on at a deadline or page timeout, over the run.
     pages_timed_out: std::sync::atomic::AtomicUsize,
+    /// URLs refused by `reject_internal_host`, in order.
+    refused: std::sync::Mutex<Vec<String>>,
 }
 
 /// Pauses before re-running a search batch that came back empty everywhere
@@ -1286,6 +1406,7 @@ impl Fetcher {
             short_retry: std::sync::atomic::AtomicBool::new(false),
             bounds: std::sync::RwLock::new(None),
             pages_timed_out: std::sync::atomic::AtomicUsize::new(0),
+            refused: std::sync::Mutex::new(Vec::new()),
             http: reqwest::Client::builder()
                 .timeout(timeout)
                 // Sites serve very different markup to something that looks like a
@@ -1294,6 +1415,17 @@ impl Fetcher {
                     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
                      Chrome/145.0.0.0 Safari/537.36",
                 )
+                .dns_resolver(std::sync::Arc::new(PublicOnly))
+                // Every hop is checked: a public page may redirect inward.
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if reject_internal_host(attempt.url().as_str()) {
+                        attempt.error("redirect to an internal address")
+                    } else if attempt.previous().len() >= 10 {
+                        attempt.stop()
+                    } else {
+                        attempt.follow()
+                    }
+                }))
                 .build()
                 .context("building the fast-path HTTP client")?,
             backend,
@@ -1536,6 +1668,35 @@ impl Fetcher {
         self.bounds.read().ok().and_then(|b| *b)
     }
 
+    /// The URLs refused so far (see `reject_internal_host`).
+    pub fn urls_refused(&self) -> Vec<String> {
+        self.refused.lock().map(|r| r.clone()).unwrap_or_default()
+    }
+
+    /// `urls` without the ones `reject_internal_host` refuses, which are
+    /// logged and remembered.
+    fn allowed(&self, urls: &[String]) -> Vec<String> {
+        let (ok, refused): (Vec<String>, Vec<String>) =
+            urls.iter().cloned().partition(|u| !reject_internal_host(u));
+        self.refuse(refused);
+        ok
+    }
+
+    /// Log and remember URLs that lead to an internal address.
+    fn refuse(&self, urls: Vec<String>) {
+        if urls.is_empty() {
+            return;
+        }
+        tracing::warn!(urls = ?urls, "refused to fetch internal addresses");
+        if let Ok(mut r) = self.refused.lock() {
+            for u in urls {
+                if !r.contains(&u) {
+                    r.push(u);
+                }
+            }
+        }
+    }
+
     /// Pages given up on at a deadline or page timeout so far.
     pub fn pages_timed_out(&self) -> usize {
         self.pages_timed_out
@@ -1544,6 +1705,7 @@ impl Fetcher {
 
     /// Fetch every URL, using a browser only where one is needed.
     pub async fn fetch_many(&self, urls: &[String]) -> Vec<PageContent> {
+        let urls = &self.allowed(urls)[..];
         if urls.is_empty() {
             return Vec::new();
         }
@@ -1605,6 +1767,7 @@ impl Fetcher {
             match page {
                 Ok(p) => pages.push(p),
                 Err(m) if m.to_browser() => needs_render.push(url),
+                Err(m) if m.kind == HttpMiss::Internal => self.refuse(vec![url]),
                 Err(m) => {
                     self.pages_timed_out
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1622,8 +1785,9 @@ impl Fetcher {
     /// Render exactly these URLs with the browser, skipping the HTTP path.
     /// Used when a page passed triage over HTTP and then yielded nothing.
     pub async fn render_many(&self, urls: &[String]) -> Vec<PageContent> {
+        let urls = self.allowed(urls);
         self.backend
-            .fetch_many_bounded(urls, self.bounds(), &self.pages_timed_out)
+            .fetch_many_bounded(&urls, self.bounds(), &self.pages_timed_out)
             .await
     }
 
@@ -1635,12 +1799,14 @@ impl Fetcher {
     async fn try_http_checked(&self, url: &str) -> Result<PageContent, Missed> {
         let miss = |kind| Missed { kind, pdf: false };
         let requested_url = url.to_string();
-        let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| miss(HttpMiss::Status))?;
+        let resp = match self.http.get(url).send().await {
+            Ok(r) => r,
+            // Refused, not unread: the browser must not be handed the page.
+            Err(e) if e.is_redirect() || resolves_internal(url).await => {
+                return Err(miss(HttpMiss::Internal));
+            }
+            Err(_) => return Err(miss(HttpMiss::Status)),
+        };
         if !resp.status().is_success() {
             return Err(miss(HttpMiss::Status));
         }
@@ -2935,6 +3101,97 @@ mod tests {
         )
         .await;
         assert!(plain_fetcher().try_http(&url).await.is_none());
+    }
+
+    #[test]
+    fn internal_hosts_are_refused_in_every_form() {
+        for u in [
+            "http://api:8080/x",
+            "http://ui/",
+            "http://localhost/",
+            "http://localhost./",
+            "http://printer.local/",
+            "http://db.internal/",
+            "http://app.localhost/",
+            "http://127.0.0.1/",
+            "http://2130706433/",
+            "http://0x7f.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://10.0.0.5/",
+            "http://172.16.1.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.64.0.1/",
+            "http://100.127.255.254/",
+            "http://0.0.0.0/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+            "http://224.0.0.1/",
+            "http://198.18.0.1/",
+            "http://240.0.0.1/",
+            "http://255.255.255.255/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[2002:7f00:1::]/",
+            "http://[::127.0.0.1]/",
+            "file:///etc/passwd",
+            "ftp://example.com/",
+            "not a url",
+        ] {
+            assert!(reject_internal_host(u), "{u} must be refused");
+        }
+        for u in [
+            "https://example.com/",
+            "https://example.com./x",
+            "https://www.boe.es/buscar/doc.php?id=BOE-A-2020-1",
+            "http://100.128.0.1/",
+            "http://8.8.8.8/",
+            "http://[2001:4860:4860::8888]/",
+            "http://[64:ff9b::808:808]/",
+            "http://198.17.0.1/",
+        ] {
+            assert!(!reject_internal_host(u), "{u} must be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_that_resolves_inward_is_refused_by_the_resolver() {
+        use reqwest::dns::Resolve;
+        // `localhost` resolves from the hosts file: no network.
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        assert!(PublicOnly.resolve(name).await.is_err());
+        assert!(resolves_internal("http://localhost:1/x").await);
+        assert!(internal_ip("127.0.0.1".parse().unwrap()));
+        assert!(internal_ip("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!internal_ip("8.8.8.8".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_an_internal_address_is_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let inner = serve_once("text/html", b"<html>secret</html>".to_vec(), "/secret").await;
+        let target = inner.replace("127.0.0.1", "localhost");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outer = format!("http://{}/start", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let head = format!(
+                    "HTTP/1.1 302 Found\r\nlocation: {target}\r\ncontent-length: 0\r\n\
+                     connection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+            }
+        });
+        // Straight to the client: the listener itself is on loopback.
+        let miss = plain_fetcher().try_http_checked(&outer).await.unwrap_err();
+        assert_eq!(miss.kind, HttpMiss::Internal);
+        assert!(!miss.to_browser(), "a refused redirect is not rendered");
+        // And through the fetcher, the loopback URL is refused and named.
+        let f = plain_fetcher();
+        assert!(f.fetch_many(std::slice::from_ref(&outer)).await.is_empty());
+        assert_eq!(f.urls_refused(), vec![outer]);
     }
 
     /// A PDF that timed out mid-body or was too large is not downloaded

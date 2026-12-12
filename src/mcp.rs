@@ -900,7 +900,7 @@ fn option_schema(spec: &OptionSpec) -> Value {
 
 /// String options that also take an array of strings (joined before the
 /// catalogue validates them).
-const LIST_OPTIONS: [&str; 1] = ["fields"];
+const LIST_OPTIONS: [&str; 2] = ["fields", "urls"];
 
 /// The options a person would set, lifted to top-level tool arguments. The
 /// rest of the catalogue goes through `options`; `format` is chosen when the
@@ -2149,7 +2149,7 @@ mod tests {
     }
 
     #[test]
-    fn fields_take_a_string_or_an_array() {
+    fn list_options_take_a_string_or_an_array() {
         let spec = catalogue()
             .into_iter()
             .flat_map(|g| g.options)
@@ -2164,6 +2164,13 @@ mod tests {
         assert_eq!(o["fields"], "official_website,email");
         let opts = RunOptions::from_map(&o).unwrap();
         assert_eq!(opts.fields.unwrap(), ["official_website", "email"]);
+        o.insert(
+            "urls".into(),
+            json!(["https://a.example/", "https://b.example/"]),
+        );
+        join_list_options(&mut o);
+        let opts = RunOptions::from_map(&o).unwrap();
+        assert_eq!(opts.urls, ["https://a.example/", "https://b.example/"]);
     }
 
     #[test]

@@ -1217,6 +1217,10 @@ pub struct Stats {
     /// subject is instead (`partial`, every answer field `not_found`).
     #[serde(default)]
     pub identity_fallback: bool,
+
+    /// URLs refused because their host is internal (`reject_internal_host`).
+    #[serde(default)]
+    pub urls_refused: usize,
 }
 
 impl Stats {

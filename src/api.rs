@@ -556,6 +556,11 @@ pub fn catalogue() -> Vec<OptionGroup> {
                     false,
                     "Ignore search results saved in the last few hours and ask the search engines again. Use it when something changed very recently.",
                 ),
+                string_opt(
+                    "urls",
+                    "Pages to read",
+                    "Up to 10 http(s) addresses, separated by spaces or commas. For a question, the answer is read from these pages only (no web search); for a list, they are read first and their links followed. Addresses on a private network are refused.",
+                ),
             ],
         },
         OptionGroup {
@@ -799,6 +804,9 @@ pub struct RunOptions {
     /// Field names the caller fixed (`fields`); `None` lets the classifier
     /// name them.
     pub fields: Option<Vec<String>>,
+    /// Pages the caller pinned (`urls`): an answer's whole evidence base, a
+    /// list's depth-1 seeds.
+    pub urls: Vec<String>,
 }
 
 impl Default for RunOptions {
@@ -819,6 +827,7 @@ impl Default for RunOptions {
             planner_thinking_control: None,
             academic: None,
             fields: None,
+            urls: Vec::new(),
         }
     }
 }
@@ -910,6 +919,26 @@ fn parse_engines(s: &str) -> Option<SearchEngines> {
 
 fn parse_academic(s: &str) -> Option<AcademicMode> {
     <AcademicMode as clap::ValueEnum>::from_str(s, false).ok()
+}
+
+/// Most pages `urls` may pin.
+pub const MAX_PINNED_URLS: usize = 10;
+
+/// `urls`: http(s) URLs separated by whitespace or commas. Internal hosts
+/// are refused when fetched (`browser::reject_internal_host`), not here.
+fn parse_url_list(s: &str) -> Result<Vec<String>, String> {
+    let urls: Vec<String> = s
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .collect();
+    if urls.len() > MAX_PINNED_URLS {
+        return Err(format!(
+            "option \"urls\" takes at most {MAX_PINNED_URLS} URLs; got {}",
+            urls.len()
+        ));
+    }
+    Scout::validate_seed_urls(&urls).map_err(|e| format!("option \"urls\": {e}"))
 }
 
 /// Most field names `fields` may fix.
@@ -1085,6 +1114,7 @@ impl RunOptions {
                     out.extract_model = Some(s).filter(|s| !s.trim().is_empty());
                 }
                 "fields" => out.fields = parse_field_list(&want_string(spec, v)?)?,
+                "urls" => out.urls = parse_url_list(&want_string(spec, v)?)?,
                 // Unreachable: the unknown-name sweep above already rejected
                 // anything not in the catalogue. Kept as an error rather than a
                 // no-op so that adding a catalogue entry without wiring it here
@@ -1572,7 +1602,7 @@ impl AppState {
             progress: None,
             // The HTTP API does not expose pinned URLs yet; an empty list keeps
             // every request on the search-driven path exactly as before.
-            seed_urls: Vec::new(),
+            seed_urls: opts.urls.clone(),
             pinned_fields: opts.fields.clone(),
             seen_lines: Default::default(),
             thread: None,
@@ -3759,6 +3789,32 @@ mod tests {
         });
         let v = result_json(&r, Format::Json, "", "id-1");
         assert_eq!(v["answer_fields"][0]["status"], "not_found");
+    }
+
+    #[test]
+    fn the_urls_option_takes_up_to_ten_http_urls() {
+        let opts = |v: Value| {
+            let mut m = Map::new();
+            m.insert("urls".into(), v);
+            RunOptions::from_map(&m)
+        };
+        let o = opts(json!(
+            "https://a.example/x,  https://b.example/y\nhttps://a.example/x"
+        ))
+        .unwrap();
+        assert_eq!(o.urls, ["https://a.example/x", "https://b.example/y"]);
+        assert!(opts(json!("")).unwrap().urls.is_empty());
+        assert!(
+            opts(json!("ftp://a.example/"))
+                .unwrap_err()
+                .contains("http(s)")
+        );
+        let many: Vec<String> = (0..11).map(|i| format!("https://e.org/{i}")).collect();
+        assert!(
+            opts(json!(many.join(" ")))
+                .unwrap_err()
+                .contains("at most 10")
+        );
     }
 
     #[test]

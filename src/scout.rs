@@ -7346,6 +7346,14 @@ impl Scout {
         report.stats.elapsed_secs = started.elapsed().as_secs_f64();
         report.stats.cost_usd = report.stats.total_cost_usd();
         report.stats.pages_timed_out = self.fetcher.pages_timed_out();
+        let refused = self.fetcher.urls_refused();
+        report.stats.urls_refused = refused.len();
+        if !refused.is_empty() {
+            report.notes.push(format!(
+                "Not fetched, because they point at internal addresses: {}.",
+                refused.join(", ")
+            ));
+        }
         report.stats.stage_ms = self.timings.snapshot();
 
         self.emit_progress(
@@ -11933,7 +11941,7 @@ impl Scout {
             let t = u.trim();
             if !(t.starts_with("http://") || t.starts_with("https://")) {
                 anyhow::bail!(
-                    "--url expects a full http(s) URL (e.g. https://example.com/page), got {u:?}"
+                    "a pinned URL must be a full http(s) URL (e.g. https://example.com/page), got {u:?}"
                 );
             }
             if !out.iter().any(|k: &String| k == t) {
