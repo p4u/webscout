@@ -206,6 +206,27 @@ pub fn markdown_body(report: &ScoutReport) -> String {
     }
 }
 
+/// What a source line adds on an academic run: " · {year} · {venue} ·
+/// {label}" for each part known, plus the passage's origin label.
+pub fn source_suffix(report: &ScoutReport, p: &crate::types::Passage) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(m) = report.papers.get(&p.url) {
+        if let Some(y) = m.year {
+            parts.push(y.to_string());
+        }
+        if let Some(v) = &m.venue {
+            parts.push(v.clone());
+        }
+        if !m.label.is_empty() {
+            parts.push(m.label.clone());
+        }
+    }
+    if let Some(l) = p.origin.label() {
+        parts.push(l.to_string());
+    }
+    parts.iter().map(|x| format!(" · {x}")).collect()
+}
+
 /// The line under a follow-up's title: what the run actually answered.
 fn follow_up_line(report: &ScoutReport) -> Option<String> {
     report
@@ -258,11 +279,12 @@ fn render_markdown(report: &ScoutReport) -> String {
                 }
                 let _ = writeln!(
                     s,
-                    "{}. [{}]({}) — supports {:.2}",
+                    "{}. [{}]({}) — supports {:.2}{}",
                     i + 1,
                     p.title,
                     p.url,
-                    p.supports
+                    p.supports,
+                    source_suffix(report, p)
                 );
             }
             let _ = writeln!(s);
@@ -364,7 +386,7 @@ fn render_terminal(report: &ScoutReport) -> String {
         if !report.evidence.is_empty() {
             let _ = writeln!(s, "Sources:");
             for (i, p) in report.evidence.iter().enumerate() {
-                let _ = writeln!(s, "  [{}] {}", i + 1, p.url);
+                let _ = writeln!(s, "  [{}] {}{}", i + 1, p.url, source_suffix(report, p));
             }
         }
     }
@@ -717,6 +739,57 @@ mod tests {
         assert!(out.contains("10 discovered"), "got: {out}");
         assert!(out.contains("5 enriched"), "got: {out}");
         assert!(out.contains("Links followed: 3"), "got: {out}");
+    }
+
+    #[test]
+    fn academic_sources_carry_year_venue_and_labels() {
+        let mut r = sample_marked_answer();
+        let paper = |url: &str, origin| Passage {
+            url: url.into(),
+            title: "Attention Is All You Need".into(),
+            text: "x".into(),
+            supports: 0.9,
+            injection: 0.0,
+            currency: 1.0,
+            part_support: vec![],
+            origin,
+        };
+        r.evidence = vec![
+            paper("https://arxiv.org/pdf/1706.03762", Default::default()),
+            paper(
+                "https://nejm.org/doi/10.1056/x",
+                crate::types::PassageOrigin::Abstract,
+            ),
+        ];
+        r.papers.insert(
+            "https://arxiv.org/pdf/1706.03762".into(),
+            crate::types::PaperMeta {
+                title: "Attention Is All You Need".into(),
+                year: Some(2017),
+                venue: Some("NeurIPS".into()),
+                label: "preprint copy of a paper published in NeurIPS (2017)".into(),
+                ..Default::default()
+            },
+        );
+        let md = render(&r, Format::Markdown).unwrap();
+        assert!(
+            md.contains("— supports 0.90 · 2017 · NeurIPS · preprint copy of a paper published in NeurIPS (2017)\n"),
+            "{md}"
+        );
+        assert!(
+            md.contains("— supports 0.90 · abstract only: the paper's body was not read\n"),
+            "{md}"
+        );
+        let term = render(&r, Format::Terminal).unwrap();
+        assert!(
+            term.contains("[1] https://arxiv.org/pdf/1706.03762 · 2017 · NeurIPS"),
+            "{term}"
+        );
+        let json = render(&r, Format::Json).unwrap();
+        assert!(json.contains("\"papers\""), "JSON carries papers as is");
+        // A run with no papers prints its sources exactly as before.
+        let plain = render(&sample_marked_answer(), Format::Markdown).unwrap();
+        assert!(!plain.contains(" · "), "{plain}");
     }
 
     #[test]

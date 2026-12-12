@@ -1114,7 +1114,56 @@ function sourceItem(source, id, n) {
     meta.title = 'How strongly this page supports the answer';
     li.appendChild(meta);
   }
+  // Academic runs: the paper's year, venue and citations, and its labels.
+  const paper = paperLine(source.paper);
+  if (paper) {
+    const line = document.createElement('p');
+    line.className = 'source__paper';
+    line.textContent = paper;
+    li.appendChild(line);
+  }
+  const labels = sourceLabels(source);
+  if (labels.length) {
+    const row = document.createElement('p');
+    row.className = 'source__labels';
+    for (const label of labels) {
+      const tag = document.createElement('span');
+      tag.className = /retract/.test(label) ? 'source__label source__label--warn' : 'source__label';
+      tag.textContent = label;
+      row.appendChild(tag);
+    }
+    li.appendChild(row);
+  }
   return li;
+}
+
+/** "2017 · NeurIPS · 131,834 citations", or '' when the source is no known paper. */
+function paperLine(paper) {
+  if (!paper || typeof paper !== 'object') return '';
+  const parts = [];
+  if (Number.isInteger(paper.year)) parts.push(String(paper.year));
+  if (typeof paper.venue === 'string' && paper.venue) parts.push(paper.venue);
+  if (Number.isInteger(paper.cited_by)) {
+    const n = paper.cited_by;
+    parts.push(`${n.toLocaleString('en-US')} citation${n === 1 ? '' : 's'}`);
+  }
+  return parts.join(' · ');
+}
+
+const ORIGIN_LABELS = {
+  excerpt: 'excerpts only',
+  abstract: 'abstract only',
+  term_check: 'term check',
+};
+
+/** Labels a source carries: its paper's (preprint, retracted, …) and its origin. */
+function sourceLabels(source) {
+  const labels = [];
+  const label = source?.paper?.label;
+  if (typeof label === 'string' && label) labels.push(...label.split('; '));
+  const origin = ORIGIN_LABELS[source?.origin];
+  if (origin) labels.push(origin);
+  return labels;
 }
 
 function setSourcesOpen(open) {

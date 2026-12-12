@@ -1507,6 +1507,21 @@ impl AppState {
 
 // -------------------------------------------------------------- responses --
 
+/// One answer source for the result event and MCP `full`: its paper
+/// metadata (academic runs) and what its text is, beside url and support.
+pub(crate) fn source_json(report: &ScoutReport, p: &crate::types::Passage) -> Value {
+    let mut v = json!({
+        "url": p.url,
+        "title": p.title,
+        "supports": p.supports,
+        "origin": p.origin,
+    });
+    if let Some(m) = report.papers.get(&p.url) {
+        v["paper"] = json!(m);
+    }
+    v
+}
+
 /// The HTTP status for a refused `follow_up_of`.
 fn refusal_status(r: ParentRefusal) -> StatusCode {
     match r {
@@ -1594,11 +1609,7 @@ fn result_json(report: &ScoutReport, format: Format, content: &str, run_id: &str
         "kind": report.mission.kind,
         "summary": crate::output::gloss(report),
         "body": crate::output::markdown_body(report),
-        "sources": report.evidence.iter().map(|p| json!({
-            "url": p.url,
-            "title": p.title,
-            "supports": p.supports,
-        })).collect::<Vec<_>>(),
+        "sources": report.evidence.iter().map(|p| source_json(report, p)).collect::<Vec<_>>(),
         "quarantined": report.quarantined_sources,
         "notes": report.notes,
         "stats": report.stats,
@@ -3610,6 +3621,40 @@ mod tests {
             run_date: Some("2026-12-12".into()),
             papers: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_source_carries_its_paper_and_origin_when_known() {
+        let mut r = report("q");
+        let p = crate::types::Passage {
+            url: "https://arxiv.org/pdf/1706.03762".into(),
+            title: "t".into(),
+            text: "x".into(),
+            supports: 0.8,
+            injection: 0.0,
+            currency: 1.0,
+            part_support: vec![],
+            origin: crate::types::PassageOrigin::Excerpt,
+        };
+        let plain = source_json(&r, &p);
+        assert!(plain.get("paper").is_none());
+        assert_eq!(plain["origin"], "excerpt");
+        r.papers.insert(
+            p.url.clone(),
+            crate::types::PaperMeta {
+                title: "Attention".into(),
+                year: Some(2017),
+                cited_by: Some(5),
+                ..Default::default()
+            },
+        );
+        let with = source_json(&r, &p);
+        assert_eq!(with["paper"]["year"], 2017);
+        assert_eq!(with["paper"]["cited_by"], 5);
+        assert!(
+            with["paper"].get("abstract_text").is_none(),
+            "never shown as metadata"
+        );
     }
 
     #[tokio::test]

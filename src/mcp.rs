@@ -1340,12 +1340,11 @@ fn full_json(job: &Job, shown: &Shown) -> Value {
         "outcome": report.outcome.as_str(),
         "summary": crate::output::gloss(report),
         "text": crate::output::markdown_body(report),
-        "sources": report.evidence.iter().enumerate().map(|(i, p)| json!({
-            "n": i + 1,
-            "url": p.url,
-            "title": p.title,
-            "supports": p.supports,
-        })).collect::<Vec<_>>(),
+        "sources": report.evidence.iter().enumerate().map(|(i, p)| {
+            let mut s = crate::api::source_json(report, p);
+            s["n"] = json!(i + 1);
+            s
+        }).collect::<Vec<_>>(),
         "notes": report.notes,
         "quarantined_sources": report.quarantined_sources,
         "cost": cost_json(&usage),
