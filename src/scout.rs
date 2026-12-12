@@ -3750,7 +3750,8 @@ fn source_meta_from(
     if screen == Some(true) && cached.is_some() {
         return cached;
     }
-    let is_paper = crate::scholar::is_paper_source(url, None);
+    let unregistered = cached.as_ref().is_some_and(|c| c.unregistered);
+    let is_paper = crate::scholar::is_paper_source(url, None) && !unregistered;
     let mut m = PaperMeta {
         retraction: is_paper.then(|| {
             cached
@@ -3876,14 +3877,22 @@ pub(crate) const UNSUPPORTED_FLOOR: f64 = 0.5;
 /// Built as a pure function so the wording is testable and so the staleness retry
 /// can re-ask exactly the same pair of the second draft — comparing two drafts
 /// scored by differently worded questions would be meaningless.
-pub(crate) fn answer_checks(today: &str) -> Vec<(String, Value)> {
+pub(crate) fn answer_checks(today: &str, academic: bool) -> Vec<(String, Value)> {
+    // An academic answer gives a paper's venue and year from `source_metadata`:
+    // read against the passages alone, F6x's "Annals, 2008" scored 0.94 (round 3).
+    let supported = if academic {
+        "Every assertion traces to something in the evidence, or is a source's year, venue, \
+         authors, preprint status or retraction that `source_metadata` states for it."
+    } else {
+        "Every assertion traces to something in the evidence."
+    };
     vec![
         (
             "unsupported".into(),
             noul(
                 "Does `answer` assert anything that `evidence` does not support?",
                 "It contains a claim, figure, or name that no evidence item states.",
-                "Every assertion traces to something in the evidence.",
+                supported,
             ),
         ),
         // The measured failure this exists to catch: a model whose training data
@@ -4077,6 +4086,8 @@ const GAP_MARKERS: &[&str] = &[
     "sources don't",
     "none of the sources",
     "no source states",
+    // TERM_CHECK_MISSING_NOTE's wording: C1x's sentence came back [unsupported].
+    "could not be consulted",
 ];
 
 /// A sentence that asserts nothing about the world: a lead-in ending in a
@@ -5057,9 +5068,9 @@ fn record_order(
 /// year or count the record lacks. `link` falls back to `fallback_link`.
 fn paper_values(meta: &PaperMeta, fallback_link: &str) -> Vec<(&'static str, String)> {
     let link = meta
-        .doi
-        .as_ref()
-        .map(|d| format!("https://doi.org/{d}"))
+        .list_link
+        .clone()
+        .or_else(|| meta.doi.as_ref().map(|d| format!("https://doi.org/{d}")))
         .or_else(|| (!fallback_link.is_empty()).then(|| fallback_link.to_string()))
         .or_else(|| {
             meta.arxiv_id
@@ -5109,7 +5120,11 @@ fn fill_paper_record(rec: &mut Record, meta: &PaperMeta, fallback_link: &str) {
             },
         );
     }
-    rec.paper = Some(meta.clone());
+    // The label speaks of the row's own link: "preprint copy" fired on DOI
+    // rows whenever OpenAlex's open-access copy was on arXiv (round 3).
+    let mut meta = meta.clone();
+    meta.label = crate::scholar::source_label(Some(&meta), rec.get("link"));
+    rec.paper = Some(meta);
 }
 
 /// Two records resolved to different OpenAlex works are distinct papers,
@@ -11836,21 +11851,31 @@ impl Scout {
         evidence: &[Passage],
         draft: &str,
     ) -> Option<(f64, f64)> {
+        let metadata = self.source_metadata(mission, evidence);
+        let metadata_cost = if metadata.is_empty() {
+            0
+        } else {
+            crate::typesafe::state_cost(&metadata)
+        };
+        let budget = self.jev.state_budget_chars().saturating_sub(metadata_cost);
+        // The answer shares this request's budget with the evidence, so it is
+        // bounded too — a long answer would otherwise push an already-fitted
+        // evidence list back over the limit.
+        let mut state = json!({
+            "question": &mission.query,
+            "today": &self.today,
+            "answer": truncate(draft, 12_000),
+            "evidence": fit_evidence(evidence, EVIDENCE_TEXT_CHARS, budget),
+        });
+        if !metadata.is_empty() {
+            state["source_metadata"] = json!(metadata);
+            state["metadata_note"] = json!(METADATA_NOTE);
+        }
+        let checks = answer_checks(&self.today, !metadata.is_empty());
         let a = self
             .timed(
                 "11 verify answer",
-                self.jev.ask(
-                    json!({
-                        // The answer shares this request's budget with the evidence, so
-                        // it is bounded too — a long answer would otherwise push an
-                        // already-fitted evidence list back over the limit.
-                        "question": &mission.query,
-                        "today": &self.today,
-                        "answer": truncate(draft, 12_000),
-                        "evidence": fit_evidence(evidence, EVIDENCE_TEXT_CHARS, self.jev.state_budget_chars()),
-                    }),
-                    crate::typesafe::questions(answer_checks(&self.today)),
-                ),
+                self.jev.ask(state, crate::typesafe::questions(checks)),
             )
             .await
             .ok()?;
@@ -22249,7 +22274,7 @@ mod tests {
     /// information the writer had.
     #[test]
     fn answer_checks_name_today_in_the_stale_question() {
-        let qs = answer_checks("2026-09-19");
+        let qs = answer_checks("2026-09-19", false);
         let ids: Vec<&str> = qs.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["unsupported", "stale"]);
 
@@ -22274,11 +22299,24 @@ mod tests {
     /// here so a future edit to `answer_checks` cannot quietly drop it.
     #[test]
     fn answer_checks_keep_the_unsupported_question_intact() {
-        let qs = answer_checks("2026-09-19");
+        let qs = answer_checks("2026-09-19", false);
         let unsupported = &qs[0].1;
         assert_eq!(
             unsupported["instructions"],
             "Does `answer` assert anything that `evidence` does not support?"
+        );
+        assert!(
+            !unsupported["criteria"]["false"]
+                .as_str()
+                .unwrap()
+                .contains("source_metadata")
+        );
+        let academic = answer_checks("2026-09-19", true);
+        assert!(
+            academic[0].1["criteria"]["false"]
+                .as_str()
+                .unwrap()
+                .contains("source_metadata")
         );
     }
 
@@ -22689,6 +22727,10 @@ mod tests {
         assert!(answer_admits_a_gap(
             "*   **Email:** This was not found in the sources."
         ));
+        let unchecked = "The literature index could not be consulted for the exact phrase, so \
+                         whether the term is attested remains unsettled.";
+        assert!(answer_admits_a_gap(unchecked));
+        assert!(is_meta_claim(unchecked));
         assert!(!answer_admits_a_gap(
             "The profile is as follows:\n*   **Members:** 24,000 [2]."
         ));
@@ -23619,6 +23661,14 @@ mod tests {
             Some(Retraction::Unknown)
         );
         assert!(source_meta_from("https://blog.example/post", None, None).is_none());
+        // A DOI neither OpenAlex nor Crossref holds is no paper: no status, no cap.
+        let unregistered = PaperMeta {
+            doi: Some("10.1126/science.zgpxphd".into()),
+            unregistered: true,
+            ..Default::default()
+        };
+        let blog = "https://www.science.org/doi/10.1126/science.zgpxphd";
+        assert!(source_meta_from(blog, Some(unregistered), None).is_none());
         // A preprint server with nothing resolved says so, without a status.
         let bio = source_meta_from("https://www.biorxiv.org/content/early/x", None, None).unwrap();
         assert_eq!(
@@ -23766,6 +23816,26 @@ mod tests {
         assert_eq!(
             rec.paper.as_ref().unwrap().openalex_id.as_deref(),
             Some("W2626778328")
+        );
+        // The label follows the row's link: a DOI row is no "preprint copy",
+        // and a venue's own DOI wins over the working paper's.
+        meta.peer_reviewed_version = true;
+        meta.list_venue = Some("Journal of Econometrics".into());
+        meta.list_link = Some("https://doi.org/10.1016/j.jeconom.2020.10.012".into());
+        meta.label = "preprint copy of a paper published in NBER".into();
+        let mut rec = Record::default();
+        fill_paper_record(&mut rec, &meta, "https://arxiv.org/abs/1808.05293");
+        assert_eq!(
+            rec.get("link"),
+            "https://doi.org/10.1016/j.jeconom.2020.10.012"
+        );
+        assert_eq!(rec.paper.as_ref().unwrap().label, "");
+        meta.list_link = None;
+        let mut rec = Record::default();
+        fill_paper_record(&mut rec, &meta, "https://arxiv.org/abs/1808.05293");
+        assert_eq!(
+            rec.paper.as_ref().unwrap().label,
+            "preprint copy of a paper published in Journal of Econometrics (2017)"
         );
     }
 

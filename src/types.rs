@@ -475,6 +475,14 @@ pub struct PaperMeta {
     /// Where OpenAlex sends a reader (`Work::link`), for a row without a DOI.
     #[serde(skip)]
     pub landing_url: Option<String>,
+    /// Paper lists: the publishing venue's own DOI link when it differs from
+    /// the work's (an NBER paper OpenAlex merged with its journal article).
+    #[serde(skip)]
+    pub list_link: Option<String>,
+    /// Neither OpenAlex nor Crossref holds the url's DOI: no registered
+    /// paper, so no retraction status applies.
+    #[serde(skip)]
+    pub unregistered: bool,
 }
 
 /// Where a specific field value was verified: the page it came from and how

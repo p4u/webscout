@@ -18,6 +18,29 @@ pub use crate::browser::ACADEMIC_CORE_DOMAINS;
 /// Planner domains kept after normalisation, before Jev admits them.
 pub const ACADEMIC_MAX_DOMAINS: usize = 60;
 
+/// A doi.org link to a publisher's DOI, not a preprint server's DataCite one
+/// (arXiv 10.48550, Zenodo 10.5281, SSRN 10.2139, OSF 10.31219/10.31234).
+fn is_publisher_doi_link(url: &str) -> bool {
+    let Some(doi) = url
+        .strip_prefix("https://doi.org/")
+        .or_else(|| url.strip_prefix("http://doi.org/"))
+        .or_else(|| url.strip_prefix("https://dx.doi.org/"))
+    else {
+        return false;
+    };
+    doi.starts_with("10.")
+        && ![
+            "10.48550/",
+            "10.5281/",
+            "10.2139/",
+            "10.31219/",
+            "10.31234/",
+            "10.1101/",
+        ]
+        .iter()
+        .any(|p| doi.starts_with(p))
+}
+
 /// Hosts whose copy of a paper is a preprint-server copy.
 const PREPRINT_SERVERS: &[&str] = &[
     "arxiv.org",
@@ -714,13 +737,49 @@ impl Work {
             .chain(self.locations.iter().flatten())
     }
 
+    /// Some location holds the published version; a repository's copy never
+    /// does (a university portal made GWTC-5.0 "published", round 3).
     pub fn is_published(&self) -> bool {
-        self.all_locations().any(|l| l.is_published == Some(true))
+        self.all_locations().any(|l| {
+            l.is_published == Some(true)
+                && l.source.as_ref().and_then(|s| s.kind.as_deref()) != Some("repository")
+        })
+    }
+
+    /// The journal or proceedings location that publishes the work: one marked
+    /// published, else one at the venue's own DOI (OpenAlex marks a merged
+    /// working paper's journal article `acceptedVersion`, unpublished).
+    fn venue_location(&self) -> Option<&Location> {
+        let at_venue = |l: &&Location| {
+            l.source
+                .as_ref()
+                .and_then(|s| s.kind.as_deref())
+                .is_some_and(|t| VENUE_SOURCE_TYPES.contains(&t))
+        };
+        self.all_locations()
+            .filter(at_venue)
+            .find(|l| l.is_published == Some(true))
+            .or_else(|| {
+                self.all_locations().filter(at_venue).find(|l| {
+                    l.landing_page_url
+                        .as_deref()
+                        .is_some_and(is_publisher_doi_link)
+                })
+            })
+    }
+
+    /// Where a list row links when a venue publishes the work under its own DOI.
+    pub fn venue_link(&self) -> Option<String> {
+        self.venue_location()?
+            .landing_page_url
+            .clone()
+            .filter(|u| is_publisher_doi_link(u))
     }
 
     /// A paper list's publication status and venue: published only at a
-    /// journal or proceedings location, never by a repository copy (round 2
-    /// read GWTC-5.0 as published in a university portal, NBER papers as no preprint).
+    /// journal or proceedings location, or at the work's own publisher DOI,
+    /// never by a repository copy (round 2 read GWTC-5.0 as published in a
+    /// university portal, NBER papers as no preprint).
     pub fn list_status(&self) -> (Option<bool>, Option<String>) {
         let at_venue = |l: &&Location| {
             l.source
@@ -735,14 +794,23 @@ impl Work {
                 .map(|v| clean_meta_text(v, 150))
                 .filter(|v| !v.is_empty())
         };
-        let venue = self
-            .all_locations()
-            .filter(at_venue)
-            .find(|l| l.is_published == Some(true))
-            .or_else(|| self.all_locations().find(at_venue));
-        if let Some(l) = venue.filter(|l| l.is_published == Some(true)) {
+        if let Some(l) = self.venue_location() {
             return (Some(true), name(l));
         }
+        let kind = self.kind.as_deref().unwrap_or_default();
+        // A proceedings paper whose only published location is its own DOI,
+        // with no source on record (PoS, round 3): published, venue unknown.
+        let own_doi_published = self.all_locations().any(|l| {
+            l.is_published == Some(true)
+                && l.source.is_none()
+                && l.landing_page_url
+                    .as_deref()
+                    .is_some_and(is_publisher_doi_link)
+        });
+        if own_doi_published && !UNPUBLISHED_TYPES.contains(&kind) {
+            return (Some(true), None);
+        }
+        let venue = self.all_locations().find(at_venue);
         let server = self
             .all_locations()
             .find(|l| {
@@ -751,7 +819,6 @@ impl Work {
                     .is_some_and(on_preprint_server)
             })
             .and_then(name);
-        let kind = self.kind.as_deref().unwrap_or_default();
         let sourced: Vec<&Location> = self
             .all_locations()
             .filter(|l| l.source.as_ref().is_some_and(|s| s.kind.is_some()))
@@ -760,7 +827,10 @@ impl Work {
             && sourced
                 .iter()
                 .all(|l| l.source.as_ref().and_then(|s| s.kind.as_deref()) == Some("repository"));
-        let unpublished = UNPUBLISHED_TYPES.contains(&kind) || only_copies;
+        // Repository copies of a work typed article say nothing either way:
+        // an ApJ paper known only by its MPG.PuRe copy is no preprint (round 3).
+        let unpublished = UNPUBLISHED_TYPES.contains(&kind)
+            || (only_copies && !matches!(kind, "article" | "conference-paper" | "book-chapter"));
         // A working paper's series (NBER) names where it appeared; another
         // repository is only a copy.
         let fallback = || {
@@ -915,6 +985,8 @@ pub fn work_meta(w: &Work) -> PaperMeta {
         list_venue,
         work_type: w.kind.clone().unwrap_or_default(),
         landing_url: w.link(),
+        list_link: w.venue_link(),
+        unregistered: false,
     }
 }
 
@@ -1030,7 +1102,8 @@ pub fn source_label(meta: Option<&PaperMeta>, url: &str) -> String {
             parts.push("preprint".into())
         }
         Some(m) if on_preprint_server(url) && m.peer_reviewed_version => {
-            parts.push(match (&m.venue, m.year) {
+            let venue = m.list_venue.as_ref().or(m.venue.as_ref());
+            parts.push(match (venue, m.year) {
                 (Some(v), Some(y)) => format!("preprint copy of a paper published in {v} ({y})"),
                 (Some(v), None) => format!("preprint copy of a paper published in {v}"),
                 _ => "preprint copy of a published paper".into(),
@@ -1564,6 +1637,14 @@ static NCBI: std::sync::LazyLock<Gate> =
 const THROTTLE_STRIKES: u32 = 4;
 const THROTTLE_WAIT_MAX: Duration = Duration::from_secs(10);
 
+/// Why a scholarly GET gave no body: the service holds no such record (404),
+/// or anything else (refused, throttled, failed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    NotFound,
+    Other,
+}
+
 /// What a 429 leads to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum OnThrottle {
@@ -1627,8 +1708,8 @@ pub struct Scholar {
     metas: Mutex<HashMap<String, PaperMeta>>,
     /// Jev's metadata screen, by `screen_key`: true passed.
     screened: Mutex<HashMap<String, bool>>,
-    /// Crossref verdict per DOI; `None` when the call failed.
-    crossref: Mutex<HashMap<String, Option<bool>>>,
+    /// Crossref verdict per DOI, or why there is none.
+    crossref: Mutex<HashMap<String, Result<bool, Refusal>>>,
     /// DOI per PMCID/PMID from NCBI; `None` when it has none or failed.
     ncbi_dois: Mutex<HashMap<String, Option<String>>>,
     /// Discovery works by the url their hit points at, resolved without a
@@ -1741,14 +1822,26 @@ impl Scholar {
         timeout: Duration,
         api: Api,
     ) -> Option<(Value, Option<f64>)> {
+        self.fetch_json(url, timeout, api).await.ok()
+    }
+
+    /// `get_json`, telling a 404 (the service holds no such record) apart.
+    async fn fetch_json(
+        &self,
+        url: &str,
+        timeout: Duration,
+        api: Api,
+    ) -> Result<(Value, Option<f64>), Refusal> {
         match api {
-            Api::OpenAlexSearch if self.budget.search_throttled() => return None,
-            Api::OpenAlexLookup if self.budget.lookup_throttled() => return None,
+            Api::OpenAlexSearch if self.budget.search_throttled() => return Err(Refusal::Other),
+            Api::OpenAlexLookup if self.budget.lookup_throttled() => return Err(Refusal::Other),
             _ => {}
         }
         let gate = self.gate(api);
         let _permit = match api {
-            Api::OpenAlexSearch | Api::OpenAlexLookup => Some(self.sem.acquire().await.ok()?),
+            Api::OpenAlexSearch | Api::OpenAlexLookup => {
+                Some(self.sem.acquire().await.map_err(|_| Refusal::Other)?)
+            }
             _ => None,
         };
         let _serial = match &gate.serial {
@@ -1761,7 +1854,7 @@ impl Scholar {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::debug!(error = %e.without_url(), "scholarly request failed");
-                    return None;
+                    return Err(Refusal::Other);
                 }
             };
             let status = resp.status();
@@ -1802,18 +1895,23 @@ impl Scholar {
                             Api::OpenAlexLookup => self.budget.trip_lookup(),
                             _ => {}
                         }
-                        return None;
+                        return Err(Refusal::Other);
                     }
                 }
             }
+            if status.as_u16() == 404 {
+                return Err(Refusal::NotFound);
+            }
             if !status.is_success() {
                 tracing::debug!(status = status.as_u16(), "scholarly request refused");
-                return None;
+                return Err(Refusal::Other);
             }
-            let body = resp.text().await.ok()?;
-            return serde_json::from_str(&body).ok().map(|v| (v, cost));
+            let body = resp.text().await.map_err(|_| Refusal::Other)?;
+            return serde_json::from_str(&body)
+                .map(|v| (v, cost))
+                .map_err(|_| Refusal::Other);
         }
-        None
+        Err(Refusal::Other)
     }
 
     /// Was an `OPENALEX_API_KEY` given (its own daily budget)?
@@ -1901,27 +1999,35 @@ impl Scholar {
 
     /// A free lookup by `doi:…`, `pmid:…` or `pmcid:…`.
     async fn lookup(&self, id: &str) -> Option<Work> {
+        self.lookup_or_missing(id).await.ok()
+    }
+
+    async fn lookup_or_missing(&self, id: &str) -> Result<Work, Refusal> {
         let url = self.openalex_url(&format!("/works/{id}"), &[("select", SELECT.to_string())]);
         let (body, _) = self
-            .get_json(&url, LOOKUP_TIMEOUT, Api::OpenAlexLookup)
+            .fetch_json(&url, LOOKUP_TIMEOUT, Api::OpenAlexLookup)
             .await?;
-        serde_json::from_value(body).ok()
+        serde_json::from_value(body).map_err(|_| Refusal::Other)
     }
 
     /// Crossref's retraction verdict for a DOI; never asked for arXiv's own
     /// DataCite DOIs.
     pub async fn crossref_retracted(&self, doi: &str) -> Option<bool> {
+        self.crossref_verdict(doi).await.ok()
+    }
+
+    async fn crossref_verdict(&self, doi: &str) -> Result<bool, Refusal> {
         if doi.starts_with("10.48550/") {
-            return None;
+            return Err(Refusal::Other);
         }
-        if let Some(v) = self.crossref.lock().ok()?.get(doi) {
-            return *v;
+        if let Some(v) = self.crossref.lock().ok().and_then(|m| m.get(doi).copied()) {
+            return v;
         }
         let url = format!("https://api.crossref.org/works/{doi}");
         let v = self
-            .get_json(&url, LOOKUP_TIMEOUT, Api::Crossref)
+            .fetch_json(&url, LOOKUP_TIMEOUT, Api::Crossref)
             .await
-            .and_then(|(b, _)| crossref_retracted(&b));
+            .and_then(|(b, _)| crossref_retracted(&b).ok_or(Refusal::Other));
         if let Ok(mut m) = self.crossref.lock() {
             m.insert(doi.to_string(), v);
         }
@@ -2033,6 +2139,7 @@ impl Scholar {
         }
         let ids = ids_from_url(url);
         let mut found: Option<(PaperMeta, Option<bool>)> = None;
+        let mut openalex_missing = false;
         let disc = self
             .discovered
             .lock()
@@ -2062,10 +2169,10 @@ impl Scholar {
             if let Some(m) = self.cached(&format!("doi:{d}")) {
                 return Some(self.keep(url, m));
             }
-            found = self
-                .lookup(&format!("doi:{d}"))
-                .await
-                .map(|w| (work_meta(&w), w.is_retracted));
+            match self.lookup_or_missing(&format!("doi:{d}")).await {
+                Ok(w) => found = Some((work_meta(&w), w.is_retracted)),
+                Err(r) => openalex_missing = r == Refusal::NotFound,
+            }
         } else if !is_file_name_title(title) {
             let q = normalize_title_query(title);
             if let Some((_, works)) = self
@@ -2084,7 +2191,20 @@ impl Scholar {
                 Some(d) => d,
                 None => self.ncbi_doi(&ids).await?,
             };
-            let crossref = self.crossref_retracted(&doi).await?;
+            let crossref = match self.crossref_verdict(&doi).await {
+                Ok(c) => c,
+                // Neither index holds the url's DOI (a Science blog post's,
+                // V2 round 3): no registered paper, so no retraction to check.
+                Err(Refusal::NotFound) if openalex_missing => {
+                    let meta = PaperMeta {
+                        doi: Some(doi),
+                        unregistered: true,
+                        ..Default::default()
+                    };
+                    return Some(self.keep(url, meta));
+                }
+                Err(_) => return None,
+            };
             let meta = PaperMeta {
                 doi: Some(doi),
                 pmid: ids.pmid.clone(),
@@ -2348,6 +2468,77 @@ mod tests {
                 Some("National Bureau of Economic Research".into())
             )
         );
+        // A university portal marked published is no publication (GWTC-5.0).
+        let mut portal = transformer();
+        portal["type"] = "preprint".into();
+        portal["primary_location"] = loc(
+            "UoB Research Portal",
+            "repository",
+            true,
+            "https://bham.ac.uk/z",
+        );
+        portal["best_oa_location"] = Value::Null;
+        portal["locations"] = serde_json::json!([]);
+        let m = work_meta(&work(portal));
+        assert!(!m.peer_reviewed_version && m.published == Some(false));
+        // Athey and Imbens: NBER merged with its accepted J. Econometrics article.
+        let mut merged = transformer();
+        merged["type"] = "report".into();
+        merged["primary_location"] =
+            loc("NBER", "repository", true, "https://doi.org/10.3386/w24963");
+        merged["best_oa_location"] = Value::Null;
+        merged["locations"] = serde_json::json!([
+            loc(
+                "Journal of Econometrics",
+                "journal",
+                false,
+                "https://doi.org/10.1016/j.jeconom.2020.10.012"
+            ),
+            loc(
+                "RePEc",
+                "repository",
+                false,
+                "http://arxiv.org/pdf/1808.05293"
+            ),
+        ]);
+        let w = work(merged);
+        assert_eq!(
+            w.list_status(),
+            (Some(true), Some("Journal of Econometrics".into()))
+        );
+        assert_eq!(
+            w.venue_link().as_deref(),
+            Some("https://doi.org/10.1016/j.jeconom.2020.10.012")
+        );
+        // A PoS paper: its own DOI location, published, with no source.
+        let mut pos = transformer();
+        pos["type"] = "conference-paper".into();
+        pos["primary_location"] = serde_json::json!({"landing_page_url": "https://doi.org/10.22323/1.514.0011", "is_published": true});
+        pos["best_oa_location"] = Value::Null;
+        pos["locations"] = serde_json::json!([loc(
+            "Proceedings Of Science",
+            "repository",
+            false,
+            "https://pos.sissa.it/514/011/"
+        )]);
+        assert_eq!(work(pos).list_status(), (Some(true), None));
+        // An article known only by a repository copy: unknown, not a preprint.
+        let mut copy = transformer();
+        copy["type"] = "article".into();
+        copy["primary_location"] = loc(
+            "MPG.PuRe",
+            "repository",
+            false,
+            "https://hdl.handle.net/21.11116/x",
+        );
+        copy["best_oa_location"] = Value::Null;
+        copy["locations"] = serde_json::json!([]);
+        assert_eq!(work(copy).list_status().0, None);
+        assert!(is_publisher_doi_link("https://doi.org/10.1016/j.x"));
+        assert!(!is_publisher_doi_link(
+            "https://doi.org/10.48550/arxiv.1706.03762"
+        ));
+        assert!(!is_publisher_doi_link("https://arxiv.org/abs/1706.03762"));
         // The Transformer, whose locations name no source type: unknown.
         assert_eq!(work(transformer()).list_status().0, None);
         let meta = work_meta(&work(transformer()));
