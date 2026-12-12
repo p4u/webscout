@@ -20,6 +20,7 @@ mod config;
 mod llm;
 mod mcp;
 mod output;
+mod scholar;
 mod scout;
 mod search_cache;
 mod stats;

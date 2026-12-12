@@ -1,0 +1,1797 @@
+//! Scholarly metadata for academic mode: OpenAlex, Crossref and arXiv
+//! clients, and the code rules the mode decides with (paper ids in urls,
+//! exact-title matching, preprint labels, three-valued retraction status).
+//! Design: `docs/specs/2026-12-12-academic-mode-design.md`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::types::{Hit, PaperKind, PaperMeta, Retraction};
+
+pub use crate::browser::ACADEMIC_CORE_DOMAINS;
+
+/// Planner domains kept after normalisation, before Jev admits them.
+pub const ACADEMIC_MAX_DOMAINS: usize = 60;
+
+/// Hosts whose copy of a paper is a preprint-server copy.
+const PREPRINT_SERVERS: &[&str] = &[
+    "arxiv.org",
+    "biorxiv.org",
+    "medrxiv.org",
+    "ssrn.com",
+    "eprint.iacr.org",
+    "preprints.org",
+    "osf.io",
+    "researchsquare.com",
+];
+
+/// Lookups and Crossref calls in flight at once.
+const SCHOLAR_CONCURRENCY: usize = 8;
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
+/// What a search costs when the response does not say (measured 2026-12-12).
+const DEFAULT_SEARCH_USD: f64 = 0.001;
+/// A discovery hit's snippet: the triage snippet budget of the other lanes.
+const HIT_SNIPPET_CHARS: usize = 600;
+const SELECT: &str = "id,doi,ids,title,publication_year,type,cited_by_count,is_retracted,\
+authorships,primary_location,best_oa_location,locations,abstract_inverted_index";
+
+// ------------------------------------------------------------------ ids --
+
+/// Paper identifiers a url carries in itself (no network).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PaperIds {
+    /// Without a version suffix.
+    pub arxiv: Option<String>,
+    pub pmid: Option<String>,
+    pub pmcid: Option<String>,
+    /// Lowercased.
+    pub doi: Option<String>,
+}
+
+impl PaperIds {
+    pub fn any(&self) -> bool {
+        self.arxiv.is_some() || self.pmid.is_some() || self.pmcid.is_some() || self.doi.is_some()
+    }
+}
+
+fn re(
+    pat: &'static str,
+    cell: &'static std::sync::OnceLock<regex::Regex>,
+) -> &'static regex::Regex {
+    cell.get_or_init(|| regex::Regex::new(pat).expect("static regex"))
+}
+
+fn arxiv_id_re() -> &'static regex::Regex {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    re(
+        r"^(\d{4}\.\d{4,5}|[a-z][a-z\-]*(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$",
+        &R,
+    )
+}
+
+/// The arXiv id in `arxiv.org/(abs|pdf)/<id>[vN][.pdf]` or
+/// `doi.org/10.48550/arxiv.<id>`, version dropped.
+pub fn arxiv_id(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    let host = u
+        .host_str()?
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+    let path = percent_decode(u.path());
+    let raw = if host == "arxiv.org" || host == "export.arxiv.org" {
+        let rest = path
+            .strip_prefix("/abs/")
+            .or_else(|| path.strip_prefix("/pdf/"))?;
+        rest.trim_end_matches('/')
+            .trim_end_matches(".pdf")
+            .to_string()
+    } else if host == "doi.org" || host == "dx.doi.org" {
+        let low = path.to_ascii_lowercase();
+        low.strip_prefix("/10.48550/arxiv.")?.to_string()
+    } else {
+        return None;
+    };
+    let caps = arxiv_id_re().captures(&raw)?;
+    Some(caps[1].to_string())
+}
+
+/// Every paper id the url itself carries. A DOI only in a page's text is
+/// never used: it can be a cited paper's, or the retracted one's on its notice.
+pub fn ids_from_url(url: &str) -> PaperIds {
+    let mut ids = PaperIds {
+        arxiv: arxiv_id(url),
+        ..Default::default()
+    };
+    let Ok(u) = url::Url::parse(url) else {
+        return ids;
+    };
+    let host = u
+        .host_str()
+        .unwrap_or_default()
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+    let path = percent_decode(u.path());
+    static PMID: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static PMC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static EPMC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if host == "pubmed.ncbi.nlm.nih.gov"
+        && let Some(c) = re(r"^/(\d{1,9})/?$", &PMID).captures(&path)
+    {
+        ids.pmid = Some(c[1].to_string());
+    }
+    if (host == "pmc.ncbi.nlm.nih.gov" || host == "ncbi.nlm.nih.gov")
+        && let Some(c) = re(r"(?i)/articles/(PMC\d+)", &PMC).captures(&path)
+    {
+        ids.pmcid = Some(c[1].to_ascii_uppercase());
+    }
+    if host == "europepmc.org"
+        && let Some(c) =
+            re(r"(?i)^/(?:abstract|article)/(MED|PMC)/(PMC)?(\d+)", &EPMC).captures(&path)
+    {
+        if c[1].eq_ignore_ascii_case("MED") {
+            ids.pmid = Some(c[3].to_string());
+        } else {
+            ids.pmcid = Some(format!("PMC{}", &c[3]));
+        }
+    }
+    if ids.arxiv.is_none() {
+        let query = u.query().map(percent_decode).unwrap_or_default();
+        ids.doi = doi_in(&path).or_else(|| doi_in(&query));
+    }
+    ids
+}
+
+/// A DOI in a url path or query: cut at the first `/suppl`, `/full`, `/pdf`,
+/// `/abstract` or `/epdf` segment after it, trailing punctuation stripped.
+pub fn doi_in(s: &str) -> Option<String> {
+    static DOI: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let m = re(r"10\.\d{4,9}/[^\s?#&]+", &DOI).find(s)?;
+    let mut doi = m.as_str().to_string();
+    let low = doi.to_ascii_lowercase();
+    let cut = ["/suppl", "/full", "/pdf", "/abstract", "/epdf"]
+        .iter()
+        .filter_map(|seg| low.find(seg))
+        .min();
+    if let Some(i) = cut {
+        doi.truncate(i);
+    }
+    let doi = doi
+        .trim_end_matches(['.', ',', ';', ':', ')', ']', '/', '"', '\''])
+        .to_ascii_lowercase();
+    valid_doi(&doi).then_some(doi)
+}
+
+fn valid_doi(doi: &str) -> bool {
+    static V: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    re(r"^10\.\d{4,9}/\S+$", &V).is_match(doi)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(v) = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `https://arxiv.org/pdf/<id>` for any arXiv url (abs, pdf, versioned, its
+/// DataCite DOI); `None` for anything else.
+pub fn canonical_arxiv_url(url: &str) -> Option<String> {
+    arxiv_id(url).map(|id| format!("https://arxiv.org/pdf/{id}"))
+}
+
+/// The paper a url names, for de-duplication: its arXiv id, else its DOI.
+pub fn paper_key(url: &str) -> Option<String> {
+    let ids = ids_from_url(url);
+    ids.arxiv
+        .map(|a| format!("arxiv:{a}"))
+        .or(ids.doi.map(|d| format!("doi:{d}")))
+}
+
+fn is_doi_link(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h == "doi.org" || h == "dx.doi.org"))
+        .unwrap_or(false)
+}
+
+/// Pooled hits with arXiv urls canonicalised and one hit per paper: the
+/// first, at its position, under the first url of the paper that is not a
+/// `doi.org` link.
+pub fn dedup_paper_hits(hits: Vec<Hit>) -> Vec<Hit> {
+    let mut out: Vec<Hit> = Vec::new();
+    let mut by_paper: HashMap<String, usize> = HashMap::new();
+    for mut h in hits {
+        if let Some(c) = canonical_arxiv_url(&h.url) {
+            h.url = c;
+        }
+        let Some(key) = paper_key(&h.url) else {
+            if !out.iter().any(|o| o.url == h.url) {
+                out.push(h);
+            }
+            continue;
+        };
+        match by_paper.get(&key) {
+            Some(&i) => {
+                if is_doi_link(&out[i].url) && !is_doi_link(&h.url) {
+                    out[i].url = h.url;
+                }
+                if out[i].snippet.is_empty() {
+                    out[i].snippet = h.snippet;
+                }
+                for e in h.engines {
+                    if !out[i].engines.contains(&e) {
+                        out[i].engines.push(e);
+                    }
+                }
+            }
+            None => {
+                by_paper.insert(key, out.len());
+                out.push(h);
+            }
+        }
+    }
+    out
+}
+
+/// Is this url a paper by itself: a paper id in it, or a PDF?
+pub fn looks_like_paper(url: &str) -> bool {
+    ids_from_url(url).any()
+        || url::Url::parse(url)
+            .map(|u| u.path().to_ascii_lowercase().ends_with(".pdf"))
+            .unwrap_or(false)
+}
+
+fn host_of(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_start_matches("www.").to_ascii_lowercase())
+        })
+        .unwrap_or_default()
+}
+
+/// Is `url` on a preprint server (subdomains included)?
+pub fn on_preprint_server(url: &str) -> bool {
+    let host = host_of(url);
+    PREPRINT_SERVERS
+        .iter()
+        .any(|s| host == *s || host.ends_with(&format!(".{s}")))
+}
+
+// --------------------------------------------------------------- titles --
+
+/// A title reduced for exact comparison: markup and LaTeX commands removed, a
+/// leading `RETRACTED:`/`WITHDRAWN:`/`[id]` and a trailing site segment cut,
+/// diacritics folded, lowercase, alphanumerics only.
+pub fn normalize_title(title: &str) -> String {
+    static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static TEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static LEAD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let t = re(r"<[^>]*>", &TAG).replace_all(title, " ");
+    let t = re(r"\\[A-Za-z]+", &TEX).replace_all(&t, " ");
+    let t = re(
+        r"(?i)^\s*(?:(?:retracted|withdrawn)\s*:\s*|\[[^\]]*\]\s*)+",
+        &LEAD,
+    )
+    .replace(&t, "");
+    let t = cut_site_segment(t.trim());
+    crate::scout::fold_ascii_lower(t)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// The title without a trailing "| Site" segment, cut as `title_key` cuts it.
+fn cut_site_segment(t: &str) -> &str {
+    let separators = [" - ", " – ", " — ", " | ", "|", " · "];
+    let mut cut: Option<usize> = None;
+    for sep in separators {
+        if let Some(i) = t.rfind(sep) {
+            let head = t[..i].trim();
+            let tail = t[i + sep.len()..].trim();
+            if !head.is_empty()
+                && !tail.is_empty()
+                && tail.split_whitespace().count() <= 5
+                && cut.is_none_or(|c| i > c)
+            {
+                cut = Some(i);
+            }
+        }
+    }
+    match cut {
+        Some(i) => &t[..i],
+        None => t,
+    }
+}
+
+/// A page title that is only a file name (a PDF's), which names no paper.
+pub fn is_file_name_title(title: &str) -> bool {
+    let t = title.trim().to_ascii_lowercase();
+    t.is_empty() || (!t.contains(' ') && t.contains('.')) || t.ends_with(".pdf")
+}
+
+/// The work whose normalised title equals `title`'s; several equal ones are
+/// settled by a published location, and a remaining tie matches nothing.
+pub fn match_title<'a>(title: &str, works: &'a [Work]) -> Option<&'a Work> {
+    let want = normalize_title(title);
+    if want.is_empty() {
+        return None;
+    }
+    let equal: Vec<&Work> = works
+        .iter()
+        .filter(|w| normalize_title(w.title.as_deref().unwrap_or_default()) == want)
+        .collect();
+    match equal.len() {
+        0 => None,
+        1 => Some(equal[0]),
+        _ => {
+            let published: Vec<&Work> = equal.into_iter().filter(|w| w.is_published()).collect();
+            (published.len() == 1).then(|| published[0])
+        }
+    }
+}
+
+// ---------------------------------------------------------------- works --
+
+/// An OpenAlex work, as much of it as academic mode reads.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Work {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub doi: Option<String>,
+    #[serde(default)]
+    pub ids: Option<WorkIds>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub publication_year: Option<Value>,
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub cited_by_count: Option<Value>,
+    #[serde(default)]
+    pub is_retracted: Option<bool>,
+    #[serde(default)]
+    pub authorships: Option<Vec<Authorship>>,
+    #[serde(default)]
+    pub primary_location: Option<Location>,
+    #[serde(default)]
+    pub best_oa_location: Option<Location>,
+    #[serde(default)]
+    pub locations: Option<Vec<Location>>,
+    #[serde(default)]
+    pub abstract_inverted_index: Option<BTreeMap<String, Vec<usize>>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WorkIds {
+    #[serde(default)]
+    pub pmid: Option<String>,
+    #[serde(default)]
+    pub pmcid: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Authorship {
+    #[serde(default)]
+    pub author: Option<Author>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Author {
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Location {
+    #[serde(default)]
+    pub landing_page_url: Option<String>,
+    #[serde(default)]
+    pub pdf_url: Option<String>,
+    #[serde(default)]
+    pub is_published: Option<bool>,
+    #[serde(default)]
+    pub source: Option<SourceRef>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SourceRef {
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WorkList {
+    #[serde(default)]
+    meta: Option<ListMeta>,
+    #[serde(default)]
+    results: Option<Vec<Work>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListMeta {
+    #[serde(default)]
+    count: Option<u64>,
+}
+
+impl Work {
+    fn all_locations(&self) -> impl Iterator<Item = &Location> {
+        self.primary_location
+            .iter()
+            .chain(self.best_oa_location.iter())
+            .chain(self.locations.iter().flatten())
+    }
+
+    pub fn is_published(&self) -> bool {
+        self.all_locations().any(|l| l.is_published == Some(true))
+    }
+
+    /// The bare `W…` id.
+    pub fn openalex_id(&self) -> Option<String> {
+        let id = self.id.as_deref()?.rsplit('/').next()?.to_string();
+        static W: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        re(r"^W\d+$", &W).is_match(&id).then_some(id)
+    }
+
+    /// The abstract, rebuilt from OpenAlex's inverted index.
+    pub fn abstract_text(&self) -> String {
+        let Some(idx) = &self.abstract_inverted_index else {
+            return String::new();
+        };
+        let mut slots: Vec<(usize, &str)> = idx
+            .iter()
+            .flat_map(|(w, ps)| ps.iter().map(move |p| (*p, w.as_str())))
+            .collect();
+        slots.sort_by_key(|(p, _)| *p);
+        slots
+            .into_iter()
+            .map(|(_, w)| w)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The url a reader of this work is sent to: the open-access PDF, its
+    /// landing page, the primary landing page, else the DOI link.
+    pub fn link(&self) -> Option<String> {
+        let oa = self.best_oa_location.as_ref();
+        oa.and_then(|l| l.pdf_url.clone())
+            .or_else(|| oa.and_then(|l| l.landing_page_url.clone()))
+            .or_else(|| {
+                self.primary_location
+                    .as_ref()
+                    .and_then(|l| l.landing_page_url.clone())
+            })
+            .or_else(|| self.doi.clone())
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+    }
+}
+
+/// Third-party text made safe to show: markup and control characters removed,
+/// whitespace collapsed, cut to `max` characters.
+pub fn clean_meta_text(s: &str, max: usize) -> String {
+    static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let t = re(r"<[^>]*>", &TAG).replace_all(s, " ");
+    let t: String = t
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    t.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// OpenAlex `type` to the kinds academic mode labels by.
+pub fn kind_of(openalex_type: &str) -> PaperKind {
+    match openalex_type {
+        "article" | "review" | "letter" | "journal-article" => PaperKind::Journal,
+        "conference-paper" | "proceedings-article" => PaperKind::Conference,
+        "preprint" | "posted-content" => PaperKind::Preprint,
+        "book" | "book-chapter" | "monograph" => PaperKind::Book,
+        _ => PaperKind::Other,
+    }
+}
+
+/// A work's metadata, cut and validated; ids and numbers that do not parse
+/// are dropped. Retraction is left to `retraction_status`.
+pub fn work_meta(w: &Work) -> PaperMeta {
+    let names: Vec<String> = w
+        .authorships
+        .iter()
+        .flatten()
+        .filter_map(|a| a.author.as_ref()?.display_name.as_deref())
+        .map(|n| clean_meta_text(n, 80))
+        .filter(|n| !n.is_empty())
+        .collect();
+    let doi = w
+        .doi
+        .as_deref()
+        .map(|d| {
+            d.trim_start_matches("https://doi.org/")
+                .trim_start_matches("http://doi.org/")
+                .to_ascii_lowercase()
+        })
+        .filter(|d| valid_doi(d));
+    let arxiv = doi
+        .as_deref()
+        .and_then(|d| d.strip_prefix("10.48550/arxiv."))
+        .filter(|id| arxiv_id_re().is_match(id))
+        .map(str::to_string)
+        .or_else(|| {
+            w.all_locations()
+                .filter_map(|l| l.landing_page_url.as_deref())
+                .find_map(arxiv_id)
+        });
+    let pmid = w
+        .ids
+        .as_ref()
+        .and_then(|i| i.pmid.as_deref())
+        .and_then(|p| p.trim_end_matches('/').rsplit('/').next())
+        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        .map(str::to_string);
+    let venue = w
+        .primary_location
+        .as_ref()
+        .and_then(|l| l.source.as_ref()?.display_name.as_deref())
+        .map(|v| clean_meta_text(v, 150))
+        .filter(|v| !v.is_empty());
+    PaperMeta {
+        title: clean_meta_text(w.title.as_deref().unwrap_or_default(), 300),
+        more_authors: names.len() > 3,
+        authors: names.into_iter().take(3).collect(),
+        year: w
+            .publication_year
+            .as_ref()
+            .and_then(Value::as_u64)
+            .filter(|y| (1000..=2100).contains(y))
+            .map(|y| y as u32),
+        venue,
+        doi,
+        arxiv_id: arxiv,
+        pmid,
+        openalex_id: w.openalex_id(),
+        cited_by: w.cited_by_count.as_ref().and_then(Value::as_u64),
+        kind: kind_of(w.kind.as_deref().unwrap_or_default()),
+        peer_reviewed_version: w.is_published(),
+        retraction: None,
+        label: String::new(),
+        abstract_text: clean_meta_text(&w.abstract_text(), 6_000),
+    }
+}
+
+/// A discovery work as a search hit; `None` when it has no url to read.
+pub fn work_hit(meta: &PaperMeta, w: &Work) -> Option<Hit> {
+    let url = w.link()?;
+    let mut lead: Vec<String> = Vec::new();
+    if let Some(y) = meta.year {
+        lead.push(y.to_string());
+    }
+    if let Some(v) = &meta.venue {
+        lead.push(v.clone());
+    }
+    lead.push(meta.abstract_text.clone());
+    let snippet: String = lead
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let snippet = if snippet.chars().count() > HIT_SNIPPET_CHARS {
+        let mut cut: String = snippet.chars().take(HIT_SNIPPET_CHARS).collect();
+        cut.push('…');
+        cut
+    } else {
+        snippet
+    };
+    Some(Hit {
+        title: meta.title.clone(),
+        url,
+        snippet,
+        engines: vec!["openalex".into()],
+        excerpt: String::new(),
+    })
+}
+
+/// The authors as a record shows them: three names, then "et al.".
+pub fn authors_line(meta: &PaperMeta) -> String {
+    let mut s = meta.authors.join(", ");
+    if meta.more_authors {
+        s.push_str(" et al.");
+    }
+    s
+}
+
+// ------------------------------------------------------ labels, retraction --
+
+/// Retracted when either source says so, clear when one answered and none
+/// did, unknown when neither answered; `None` for a source that is no paper.
+pub fn retraction_status(
+    is_paper: bool,
+    openalex: Option<bool>,
+    crossref: Option<bool>,
+) -> Option<Retraction> {
+    if !is_paper {
+        return None;
+    }
+    Some(match (openalex, crossref) {
+        (Some(true), _) | (_, Some(true)) => Retraction::Retracted,
+        (Some(false), _) | (_, Some(false)) => Retraction::Clear,
+        (None, None) => Retraction::Unknown,
+    })
+}
+
+/// Crossref's `/works/<doi>` body: does `updated-by` hold a retraction? A
+/// correction is not one. `None` when the body is not a Crossref work.
+pub fn crossref_retracted(body: &Value) -> Option<bool> {
+    let msg = body.get("message").unwrap_or(body);
+    msg.get("DOI").or_else(|| msg.get("title"))?;
+    Some(
+        msg.get("updated-by")
+            .and_then(Value::as_array)
+            .is_some_and(|ups| {
+                ups.iter()
+                    .any(|u| u.get("type").and_then(Value::as_str) == Some("retraction"))
+            }),
+    )
+}
+
+/// The label a source carries, from its metadata and where it was read.
+/// The domain alone never says "not peer-reviewed".
+pub fn source_label(meta: Option<&PaperMeta>, url: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let resolved = meta.filter(|m| !m.title.is_empty());
+    match meta.and_then(|m| m.retraction) {
+        Some(Retraction::Retracted) => parts.push("retracted".into()),
+        Some(Retraction::Unknown) => parts.push("retraction status unknown".into()),
+        _ => {}
+    }
+    match resolved {
+        Some(m) if m.kind == PaperKind::Preprint && !m.peer_reviewed_version => {
+            parts.push("preprint".into())
+        }
+        Some(m) if on_preprint_server(url) => parts.push(match (&m.venue, m.year) {
+            (Some(v), Some(y)) => format!("preprint copy of a paper published in {v} ({y})"),
+            (Some(v), None) => format!("preprint copy of a paper published in {v}"),
+            _ => "preprint copy of a published paper".into(),
+        }),
+        None if on_preprint_server(url) => {
+            parts.push("preprint server copy; publication status unknown".into())
+        }
+        _ => {}
+    }
+    parts.join("; ")
+}
+
+/// Is this a paper for retraction purposes: an id in its url or its work?
+pub fn is_paper_source(url: &str, meta: Option<&PaperMeta>) -> bool {
+    ids_from_url(url).any()
+        || meta.is_some_and(|m| m.doi.is_some() || m.arxiv_id.is_some() || m.pmid.is_some())
+}
+
+/// An arXiv API entry as metadata: the fallback when OpenAlex has no work.
+pub fn parse_arxiv_atom(xml: &str) -> Option<PaperMeta> {
+    let entry = between(xml, "<entry>", "</entry>")?;
+    let title = clean_meta_text(&decode_xml(between(entry, "<title>", "</title>")?), 300);
+    let year = between(entry, "<published>", "</published>")
+        .and_then(|d| d.get(..4)?.parse::<u32>().ok())
+        .filter(|y| (1990..=2100).contains(y));
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = entry;
+    while let Some(i) = rest.find("<name>") {
+        let after = &rest[i + 6..];
+        let Some(j) = after.find("</name>") else {
+            break;
+        };
+        names.push(clean_meta_text(&decode_xml(&after[..j]), 80));
+        rest = &after[j..];
+    }
+    let journal = between(entry, "<arxiv:journal_ref>", "</arxiv:journal_ref>")
+        .map(|j| clean_meta_text(&decode_xml(j), 150));
+    let doi = between(entry, "<arxiv:doi>", "</arxiv:doi>")
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| valid_doi(d));
+    let id = between(entry, "<id>", "</id>").and_then(arxiv_id);
+    let summary = between(entry, "<summary>", "</summary>")
+        .map(|s| clean_meta_text(&decode_xml(s), 6_000))
+        .unwrap_or_default();
+    Some(PaperMeta {
+        title,
+        more_authors: names.len() > 3,
+        authors: names.into_iter().take(3).collect(),
+        year,
+        peer_reviewed_version: journal.is_some() || doi.is_some(),
+        venue: journal,
+        doi,
+        arxiv_id: id,
+        kind: PaperKind::Preprint,
+        abstract_text: summary,
+        ..Default::default()
+    })
+}
+
+fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let i = s.find(open)? + open.len();
+    let j = s[i..].find(close)? + i;
+    Some(&s[i..j])
+}
+
+fn decode_xml(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+// --------------------------------------------------------- scholarly plan --
+
+/// A planner domain as a bare lowercase hostname: scheme, credentials, port,
+/// path and wildcard stripped; IP literals, single labels and over-long names
+/// dropped. No path prefix ever reaches the source policy.
+pub fn normalize_domain(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some(i) = s.find("://") {
+        s = s[i + 3..].to_string();
+    }
+    if let Some(i) = s.find(['/', '?', '#']) {
+        s.truncate(i);
+    }
+    if let Some(i) = s.rfind('@') {
+        s = s[i + 1..].to_string();
+    }
+    if let Some(i) = s.find(':') {
+        s.truncate(i);
+    }
+    let s = s
+        .trim_start_matches("*.")
+        .trim_start_matches("www.")
+        .trim_matches('.')
+        .to_string();
+    let ok = !s.is_empty()
+        && s.len() <= 253
+        && s.contains('.')
+        && s.parse::<std::net::Ipv4Addr>().is_err()
+        && s.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        })
+        && !s
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .all(|c| c.is_ascii_digit());
+    ok.then_some(s)
+}
+
+/// The planner's domains, normalised, de-duplicated, without core ones, at
+/// most `ACADEMIC_MAX_DOMAINS`: the ones Jev is asked to admit.
+pub fn planner_domains(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in raw.iter().filter_map(|r| normalize_domain(r)) {
+        if !ACADEMIC_CORE_DOMAINS.contains(&d.as_str()) && !out.contains(&d) {
+            out.push(d);
+        }
+        if out.len() == ACADEMIC_MAX_DOMAINS {
+            break;
+        }
+    }
+    out
+}
+
+/// The include list: the core list always, then the admitted planner domains.
+pub fn policy_domains(admitted: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = ACADEMIC_CORE_DOMAINS
+        .iter()
+        .map(|d| d.to_string())
+        .collect();
+    for d in admitted {
+        if !out.contains(d) {
+            out.push(d.clone());
+        }
+    }
+    out
+}
+
+/// The planner's `after_date` as `YYYY-MM-DD` (a bare year is its first day),
+/// or `None` when it does not parse, is before 1600, or is after `today`.
+pub fn normalize_after_date(raw: &str, today: &str) -> Option<String> {
+    let parts: Vec<&str> = raw.trim().split('-').collect();
+    let num = |s: &str, len: usize| -> Option<u32> {
+        (s.len() == len && s.chars().all(|c| c.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    let (y, m, d) = match parts.as_slice() {
+        [y] => (num(y, 4)?, 1, 1),
+        [y, m] => (num(y, 4)?, num(m, 2)?, 1),
+        [y, m, d] => (num(y, 4)?, num(m, 2)?, num(d, 2)?),
+        _ => return None,
+    };
+    if y < 1600 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let date = format!("{y:04}-{m:02}-{d:02}");
+    (date.as_str() <= today).then_some(date)
+}
+
+/// At or above this, Jev confirms the planner's `after_date`.
+pub const AFTER_DATE_FLOOR: f64 = 0.7;
+
+/// The date sent: only a Jev-confirmed one, since a wrong date silently hides
+/// valid papers. A failed ask (`None`) sends none.
+pub fn confirmed_after_date(date: Option<String>, confirmed: Option<f64>) -> Option<String> {
+    date.filter(|_| confirmed.is_some_and(|p| p >= AFTER_DATE_FLOOR))
+}
+
+// ------------------------------------------------------------ term check --
+
+/// The text between the request's own quotation marks; `None` without one.
+pub fn quoted_phrase(request: &str) -> Option<String> {
+    for (open, close) in [('"', '"'), ('“', '”'), ('«', '»')] {
+        if let Some(i) = request.find(open) {
+            let rest = &request[i + open.len_utf8()..];
+            if let Some(j) = rest.find(close) {
+                let p = rest[..j].split_whitespace().collect::<Vec<_>>().join(" ");
+                if !p.is_empty() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Does `text` contain `phrase`, case- and whitespace-insensitively?
+pub fn contains_phrase(text: &str, phrase: &str) -> bool {
+    let fold = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let p = fold(phrase);
+    !p.is_empty() && fold(text).contains(&p)
+}
+
+/// The term check as one evidence passage's text.
+pub fn term_check_text(
+    phrase: &str,
+    works: u64,
+    titles: &[String],
+    pages_with: usize,
+    pages_read: usize,
+) -> String {
+    let mut s = format!(
+        "The exact phrase \"{phrase}\" appears in {works} works indexed by OpenAlex (title, \
+         abstract or full text) and in {pages_with} of {pages_read} pages read."
+    );
+    if !titles.is_empty() {
+        s.push_str(" Top matches: ");
+        s.push_str(
+            &titles
+                .iter()
+                .map(|t| format!("\"{t}\""))
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+        s.push('.');
+    }
+    s
+}
+
+// ---------------------------------------------------------------- budget --
+
+/// The run's OpenAlex search budget and 429 breaker. Lookups by id are free
+/// and uncapped, but a 429 stops them too.
+#[derive(Debug, Default)]
+pub struct OpenAlexBudget {
+    cap: AtomicUsize,
+    used: AtomicUsize,
+    micro_usd: AtomicU64,
+    throttled: AtomicBool,
+}
+
+impl OpenAlexBudget {
+    pub fn set_cap(&self, cap: usize) {
+        self.cap.store(cap, Ordering::Relaxed);
+    }
+
+    /// Take one billed search, or refuse: cap spent or breaker open.
+    pub fn try_spend(&self) -> bool {
+        if self.throttled() {
+            return false;
+        }
+        let cap = self.cap.load(Ordering::Relaxed);
+        let mut used = self.used.load(Ordering::Relaxed);
+        while used < cap {
+            match self.used.compare_exchange_weak(
+                used,
+                used + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(now) => used = now,
+            }
+        }
+        false
+    }
+
+    pub fn record_cost(&self, usd: Option<f64>) {
+        let usd = usd
+            .filter(|u| u.is_finite() && *u >= 0.0)
+            .unwrap_or(DEFAULT_SEARCH_USD);
+        self.micro_usd
+            .fetch_add((usd * 1e6).round() as u64, Ordering::Relaxed);
+    }
+
+    /// A 429: no further OpenAlex call this run, searches or lookups.
+    pub fn trip(&self) {
+        if !self.throttled.swap(true, Ordering::Relaxed) {
+            tracing::warn!("OpenAlex throttled this run; continuing without it");
+        }
+    }
+
+    pub fn throttled(&self) -> bool {
+        self.throttled.load(Ordering::Relaxed)
+    }
+
+    pub fn searches(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn usd(&self) -> f64 {
+        self.micro_usd.load(Ordering::Relaxed) as f64 / 1e6
+    }
+}
+
+// ---------------------------------------------------------------- client --
+
+/// One run's scholarly clients, budget and metadata cache. Built per run, so
+/// nothing leaks between runs.
+pub struct Scholar {
+    http: reqwest::Client,
+    key: Option<String>,
+    cache: Option<crate::search_cache::SearchCache>,
+    pub budget: OpenAlexBudget,
+    sem: tokio::sync::Semaphore,
+    /// Metadata by url, `W…` id, `doi:`, `arxiv:` and `pmid:` keys.
+    metas: Mutex<HashMap<String, PaperMeta>>,
+    /// Jev's metadata screen, by `screen_key`: true passed.
+    screened: Mutex<HashMap<String, bool>>,
+    /// Crossref verdict per DOI; `None` when the call failed.
+    crossref: Mutex<HashMap<String, Option<bool>>>,
+}
+
+/// The key a metadata screen verdict is kept under.
+pub fn screen_key(m: &PaperMeta) -> String {
+    m.openalex_id
+        .clone()
+        .or_else(|| m.doi.as_ref().map(|d| format!("doi:{d}")))
+        .or_else(|| m.arxiv_id.as_ref().map(|a| format!("arxiv:{a}")))
+        .unwrap_or_else(|| format!("title:{}", normalize_title(&m.title)))
+}
+
+impl Scholar {
+    pub fn new(key: Option<String>, cache: Option<crate::search_cache::SearchCache>) -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(SEARCH_TIMEOUT)
+                .build()
+                .unwrap_or_default(),
+            key: key.filter(|k| !k.trim().is_empty()),
+            cache,
+            budget: OpenAlexBudget::default(),
+            sem: tokio::sync::Semaphore::new(SCHOLAR_CONCURRENCY),
+            metas: Mutex::new(HashMap::new()),
+            screened: Mutex::new(HashMap::new()),
+            crossref: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn openalex_url(&self, path: &str, params: &[(&str, String)]) -> String {
+        let mut u = url::Url::parse("https://api.openalex.org").expect("static url");
+        u.set_path(path);
+        {
+            let mut q = u.query_pairs_mut();
+            for (k, v) in params {
+                q.append_pair(k, v);
+            }
+            if let Some(k) = &self.key {
+                q.append_pair("api_key", k);
+            }
+        }
+        u.to_string()
+    }
+
+    /// GET a JSON body. A 429 from OpenAlex trips the breaker; any failure is
+    /// `None` for this call only.
+    async fn get_json(
+        &self,
+        url: &str,
+        timeout: Duration,
+        openalex: bool,
+    ) -> Option<(Value, Option<f64>)> {
+        if openalex && self.budget.throttled() {
+            return None;
+        }
+        let _permit = self.sem.acquire().await.ok()?;
+        let resp = match self.http.get(url).timeout(timeout).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(error = %e, "scholarly request failed");
+                return None;
+            }
+        };
+        let status = resp.status();
+        let cost = resp
+            .headers()
+            .get("x-ratelimit-cost-usd")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<f64>().ok());
+        if openalex && status.as_u16() == 429 {
+            self.budget.trip();
+            return None;
+        }
+        if !status.is_success() {
+            tracing::debug!(status = status.as_u16(), "scholarly request refused");
+            return None;
+        }
+        let body = resp.text().await.ok()?;
+        serde_json::from_str(&body).ok().map(|v| (v, cost))
+    }
+
+    /// One billed works search, cached under lane `openalex` by query, page
+    /// and `after_date`. `None` when refused by the budget or failed.
+    pub async fn search(
+        &self,
+        query: &str,
+        filter: Option<&str>,
+        after_date: Option<&str>,
+        page: u32,
+        per_page: u32,
+    ) -> Option<(u64, Vec<Work>)> {
+        let mut filters: Vec<String> = Vec::new();
+        if let Some(f) = filter {
+            filters.push(f.to_string());
+        }
+        if let Some(d) = after_date {
+            filters.push(format!("from_publication_date:{d}"));
+        }
+        let policy = filters.join(",");
+        let limit = (page as usize) * 1000 + per_page as usize;
+        if let Some(raw) = self
+            .cache
+            .as_ref()
+            .and_then(|c| c.get_raw("openalex", query, limit, &policy))
+        {
+            return parse_work_list(&raw);
+        }
+        if !self.budget.try_spend() {
+            return None;
+        }
+        let mut params = vec![
+            ("per-page", per_page.to_string()),
+            ("page", page.to_string()),
+            ("select", SELECT.to_string()),
+        ];
+        if !query.is_empty() {
+            params.push(("search", query.to_string()));
+        }
+        if !policy.is_empty() {
+            params.push(("filter", policy.clone()));
+        }
+        let url = self.openalex_url("/works", &params);
+        let (body, cost) = self.get_json(&url, SEARCH_TIMEOUT, true).await?;
+        let body_cost = body
+            .get("meta")
+            .and_then(|m| m.get("cost_usd"))
+            .and_then(Value::as_f64);
+        self.budget.record_cost(cost.or(body_cost));
+        let parsed = parse_work_list(&body)?;
+        if let Some(c) = &self.cache {
+            c.put_raw("openalex", query, limit, &policy, body);
+        }
+        Some(parsed)
+    }
+
+    /// A free lookup by `doi:…`, `pmid:…` or `pmcid:…`.
+    async fn lookup(&self, id: &str) -> Option<Work> {
+        let url = self.openalex_url(&format!("/works/{id}"), &[("select", SELECT.to_string())]);
+        let (body, _) = self.get_json(&url, LOOKUP_TIMEOUT, true).await?;
+        serde_json::from_value(body).ok()
+    }
+
+    /// Crossref's retraction verdict for a DOI; never asked for arXiv's own
+    /// DataCite DOIs.
+    pub async fn crossref_retracted(&self, doi: &str) -> Option<bool> {
+        if doi.starts_with("10.48550/") {
+            return None;
+        }
+        if let Some(v) = self.crossref.lock().ok()?.get(doi) {
+            return *v;
+        }
+        let url = format!("https://api.crossref.org/works/{doi}");
+        let v = self
+            .get_json(&url, LOOKUP_TIMEOUT, false)
+            .await
+            .and_then(|(b, _)| crossref_retracted(&b));
+        if let Ok(mut m) = self.crossref.lock() {
+            m.insert(doi.to_string(), v);
+        }
+        v
+    }
+
+    async fn arxiv(&self, id: &str) -> Option<PaperMeta> {
+        let _permit = self.sem.acquire().await.ok()?;
+        let url = format!("https://export.arxiv.org/api/query?id_list={id}");
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(LOOKUP_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        parse_arxiv_atom(&resp.text().await.ok()?)
+    }
+
+    /// Metadata already known for a url or a work id.
+    pub fn cached(&self, key: &str) -> Option<PaperMeta> {
+        self.metas.lock().ok()?.get(key).cloned()
+    }
+
+    /// Keep `meta` under `url` and each of its ids.
+    pub fn remember(&self, url: &str, meta: &PaperMeta) {
+        let Ok(mut m) = self.metas.lock() else { return };
+        let mut keys: Vec<String> = vec![url.to_string()];
+        keys.extend(meta.openalex_id.clone());
+        keys.extend(meta.doi.as_ref().map(|d| format!("doi:{d}")));
+        keys.extend(meta.arxiv_id.as_ref().map(|a| format!("arxiv:{a}")));
+        keys.extend(meta.pmid.as_ref().map(|p| format!("pmid:{p}")));
+        for k in keys {
+            m.insert(k, meta.clone());
+        }
+    }
+
+    pub fn screen_verdict(&self, meta: &PaperMeta) -> Option<bool> {
+        self.screened.lock().ok()?.get(&screen_key(meta)).copied()
+    }
+
+    pub fn set_screened(&self, meta: &PaperMeta, passed: bool) {
+        if let Ok(mut s) = self.screened.lock() {
+            s.insert(screen_key(meta), passed);
+        }
+    }
+
+    /// Fill the retraction status: OpenAlex `is_retracted` and, for a DOI,
+    /// Crossref, both asked.
+    async fn with_retraction(
+        &self,
+        mut meta: PaperMeta,
+        openalex: Option<bool>,
+        url: &str,
+    ) -> PaperMeta {
+        let crossref = match &meta.doi {
+            Some(d) => self.crossref_retracted(d).await,
+            None => None,
+        };
+        meta.retraction = retraction_status(is_paper_source(url, Some(&meta)), openalex, crossref);
+        meta
+    }
+
+    /// The work a page is: by an id in its url (arXiv, PubMed/PMC, DOI), else
+    /// by an exact title match (one billed search). Cached per url.
+    pub async fn resolve(&self, url: &str, title: &str) -> Option<PaperMeta> {
+        if let Some(m) = self.cached(url) {
+            return Some(m);
+        }
+        let ids = ids_from_url(url);
+        let mut found: Option<(PaperMeta, Option<bool>)> = None;
+        if let Some(a) = &ids.arxiv {
+            if let Some(m) = self.cached(&format!("arxiv:{a}")) {
+                return Some(self.keep(url, m));
+            }
+            found = match self.lookup(&format!("doi:10.48550/arxiv.{a}")).await {
+                Some(w) => Some((work_meta(&w), w.is_retracted)),
+                None => self.arxiv(a).await.map(|m| (m, None)),
+            };
+        } else if let Some(p) = &ids.pmid {
+            found = self
+                .lookup(&format!("pmid:{p}"))
+                .await
+                .map(|w| (work_meta(&w), w.is_retracted));
+        } else if let Some(p) = &ids.pmcid {
+            found = self
+                .lookup(&format!("pmcid:{p}"))
+                .await
+                .map(|w| (work_meta(&w), w.is_retracted));
+        } else if let Some(d) = &ids.doi {
+            if let Some(m) = self.cached(&format!("doi:{d}")) {
+                return Some(self.keep(url, m));
+            }
+            found = self
+                .lookup(&format!("doi:{d}"))
+                .await
+                .map(|w| (work_meta(&w), w.is_retracted));
+        } else if !is_file_name_title(title) {
+            let q = normalize_title_query(title);
+            if let Some((_, works)) = self
+                .search("", Some(&format!("title.search:{q}")), None, 1, 5)
+                .await
+                && let Some(w) = match_title(title, &works)
+            {
+                found = Some((work_meta(w), w.is_retracted));
+            }
+        }
+        let (meta, oa_retracted) = found?;
+        let meta = self.with_retraction(meta, oa_retracted, url).await;
+        Some(self.keep(url, meta))
+    }
+
+    /// A work's metadata with its retraction status, for discovery and lists.
+    pub async fn complete(&self, url: &str, w: &Work) -> PaperMeta {
+        let meta = self
+            .with_retraction(work_meta(w), w.is_retracted, url)
+            .await;
+        self.keep(url, meta)
+    }
+
+    fn keep(&self, url: &str, mut meta: PaperMeta) -> PaperMeta {
+        meta.label = source_label(Some(&meta), url);
+        self.remember(url, &meta);
+        meta
+    }
+}
+
+/// A title as a `title.search` filter value: OpenAlex filter syntax treats
+/// `,` and `|` as separators, so they become spaces.
+fn normalize_title_query(title: &str) -> String {
+    cut_site_segment(&clean_meta_text(title, 300))
+        .replace([',', '|', ':'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `meta.count` and the works of an OpenAlex list response; `None` for a
+/// body that is no list (an error).
+fn parse_work_list(body: &Value) -> Option<(u64, Vec<Work>)> {
+    let list: WorkList = serde_json::from_value(body.clone()).ok()?;
+    let results = list.results?;
+    let count = list
+        .meta
+        .and_then(|m| m.count)
+        .unwrap_or(results.len() as u64);
+    Some((count, results))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Trimmed from the measured `/works?search=attention is all you need`
+    /// response (`measurements/oa.json`), with the selected fields it lacked.
+    fn transformer() -> Value {
+        serde_json::json!({
+            "id": "https://openalex.org/W2626778328",
+            "doi": "https://doi.org/10.48550/arxiv.1706.03762",
+            "title": "Attention Is All You Need",
+            "publication_year": 2017,
+            "type": "conference-paper",
+            "cited_by_count": 131834,
+            "is_retracted": false,
+            "primary_location": {
+                "landing_page_url": "https://proceedings.neurips.cc/paper_files/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html",
+                "pdf_url": null,
+                "is_published": true,
+                "source": {"display_name": "neural information processing systems"}
+            },
+            "best_oa_location": {
+                "landing_page_url": "https://arxiv.org/abs/1706.03762",
+                "pdf_url": "https://arxiv.org/pdf/1706.03762",
+                "is_published": false
+            },
+            "locations": [],
+            "authorships": [
+                {"author": {"display_name": "Ashish Vaswani"}},
+                {"author": {"display_name": "Noam Shazeer"}},
+                {"author": {"display_name": "Niki Jitendra Parmar"}},
+                {"author": {"display_name": "Jakob Uszkoreit"}}
+            ],
+            "abstract_inverted_index": {"The": [0], "dominant": [1], "sequence": [2], "models": [3]}
+        })
+    }
+
+    fn work(v: Value) -> Work {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn ids_come_from_the_url_only() {
+        // The measured NEJM supplement url yields the article's DOI.
+        let nejm = "https://www.nejm.org/doi/suppl/10.1056/NEJMoa2032183/suppl_file/nejmoa2032183_appendix.pdf";
+        assert_eq!(
+            ids_from_url(nejm).doi.as_deref(),
+            Some("10.1056/nejmoa2032183")
+        );
+        let full = "https://www.nejm.org/doi/full/10.1056/NEJMoa2032183?os=io..";
+        assert_eq!(
+            ids_from_url(full).doi.as_deref(),
+            Some("10.1056/nejmoa2032183")
+        );
+        assert_eq!(
+            doi_in("/doi/10.1016/S0140-6736(20)31180-6/fulltext").as_deref(),
+            Some("10.1016/s0140-6736(20)31180-6")
+        );
+        assert_eq!(
+            ids_from_url("https://pubmed.ncbi.nlm.nih.gov/33031652/")
+                .pmid
+                .as_deref(),
+            Some("33031652")
+        );
+        assert_eq!(
+            ids_from_url("https://pmc.ncbi.nlm.nih.gov/articles/PMC7556338/")
+                .pmcid
+                .as_deref(),
+            Some("PMC7556338")
+        );
+        assert_eq!(
+            ids_from_url("https://europepmc.org/article/MED/33031652")
+                .pmid
+                .as_deref(),
+            Some("33031652")
+        );
+        for u in [
+            "https://arxiv.org/abs/1706.03762v7",
+            "https://arxiv.org/pdf/1706.03762v5.pdf",
+            "https://arxiv.org/pdf/1706.03762",
+            "https://doi.org/10.48550/arXiv.1706.03762",
+        ] {
+            let ids = ids_from_url(u);
+            assert_eq!(ids.arxiv.as_deref(), Some("1706.03762"), "{u}");
+            assert_eq!(ids.doi, None, "{u}: the arXiv route wins");
+        }
+        assert_eq!(
+            arxiv_id("https://arxiv.org/abs/hep-th/9711200").as_deref(),
+            Some("hep-th/9711200")
+        );
+        assert!(
+            !ids_from_url("https://www.acc.org/latest-in-cardiology/articles/2021/03/step-1").any()
+        );
+        assert!(!ids_from_url("not a url").any());
+    }
+
+    #[test]
+    fn arxiv_urls_canonicalise_and_papers_dedupe() {
+        assert_eq!(
+            canonical_arxiv_url("https://arxiv.org/abs/1706.03762v7").as_deref(),
+            Some("https://arxiv.org/pdf/1706.03762")
+        );
+        assert_eq!(canonical_arxiv_url("https://example.org/x"), None);
+        let hit = |url: &str, engine: &str| Hit {
+            title: "t".into(),
+            url: url.into(),
+            snippet: String::new(),
+            engines: vec![engine.into()],
+            excerpt: String::new(),
+        };
+        let out = dedup_paper_hits(vec![
+            hit("https://doi.org/10.1056/NEJMoa2032183", "openalex"),
+            hit("https://arxiv.org/abs/1706.03762v2", "parallel"),
+            hit(
+                "https://www.nejm.org/doi/full/10.1056/NEJMoa2032183",
+                "parallel",
+            ),
+            hit("https://arxiv.org/pdf/1706.03762v7.pdf", "openalex"),
+            hit("https://example.org/a", "parallel"),
+            hit("https://example.org/a", "parallel"),
+        ]);
+        let urls: Vec<&str> = out.iter().map(|h| h.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://www.nejm.org/doi/full/10.1056/NEJMoa2032183",
+                "https://arxiv.org/pdf/1706.03762",
+                "https://example.org/a",
+            ]
+        );
+        assert_eq!(out[0].engines, ["openalex", "parallel"]);
+        assert!(looks_like_paper("https://arxiv.org/pdf/1706.03762"));
+        assert!(looks_like_paper("https://a.example/paper.PDF"));
+        assert!(!looks_like_paper("https://a.example/blog"));
+    }
+
+    #[test]
+    fn titles_match_only_when_equal_after_normalising() {
+        assert_eq!(
+            normalize_title("RETRACTED: <i>Ileal</i>-lymphoid hyperplasia | The Lancet"),
+            "ileallymphoidhyperplasia"
+        );
+        assert_eq!(
+            normalize_title("[2104.01234] Attention Is All You Need"),
+            "attentionisallyouneed"
+        );
+        assert_eq!(normalize_title("Über \\emph{Graphen}"), "ubergraphen");
+        let a = work(transformer());
+        let mut b = transformer();
+        b["id"] = "https://openalex.org/W1".into();
+        b["primary_location"]["is_published"] = false.into();
+        let b = work(b);
+        // One equal title matches; a near title does not.
+        assert!(
+            match_title(
+                "Attention is all you need - arXiv",
+                std::slice::from_ref(&a)
+            )
+            .is_some()
+        );
+        assert!(match_title("Attention is all you need too", std::slice::from_ref(&a)).is_none());
+        // Two equal: the published one wins; two published: no match.
+        let pair = vec![b.clone(), a.clone()];
+        assert_eq!(
+            match_title("Attention Is All You Need", &pair)
+                .unwrap()
+                .openalex_id()
+                .as_deref(),
+            Some("W2626778328")
+        );
+        assert!(match_title("Attention Is All You Need", &[a.clone(), a]).is_none());
+        assert!(is_file_name_title("nejmoa2032183_appendix.pdf"));
+        assert!(!is_file_name_title("Attention Is All You Need"));
+    }
+
+    #[test]
+    fn a_work_becomes_screened_ready_metadata_and_a_hit() {
+        let w = work(transformer());
+        let m = work_meta(&w);
+        assert_eq!(m.title, "Attention Is All You Need");
+        assert_eq!(
+            m.authors,
+            ["Ashish Vaswani", "Noam Shazeer", "Niki Jitendra Parmar"]
+        );
+        assert!(m.more_authors);
+        assert_eq!(
+            authors_line(&m),
+            "Ashish Vaswani, Noam Shazeer, Niki Jitendra Parmar et al."
+        );
+        assert_eq!((m.year, m.cited_by), (Some(2017), Some(131_834)));
+        assert_eq!(
+            m.venue.as_deref(),
+            Some("neural information processing systems")
+        );
+        assert_eq!(m.doi.as_deref(), Some("10.48550/arxiv.1706.03762"));
+        assert_eq!(m.arxiv_id.as_deref(), Some("1706.03762"));
+        assert_eq!(m.openalex_id.as_deref(), Some("W2626778328"));
+        assert_eq!(m.kind, PaperKind::Conference);
+        assert!(m.peer_reviewed_version);
+        assert_eq!(m.abstract_text, "The dominant sequence models");
+        let h = work_hit(&m, &w).unwrap();
+        // The open-access PDF first.
+        assert_eq!(h.url, "https://arxiv.org/pdf/1706.03762");
+        assert_eq!(
+            h.snippet,
+            "2017 · neural information processing systems · The dominant sequence models"
+        );
+        assert_eq!(h.engines, ["openalex"]);
+
+        // Url precedence down the chain, and no url means no hit.
+        let mut v = transformer();
+        v["best_oa_location"] = Value::Null;
+        assert!(
+            work_hit(&m, &work(v.clone()))
+                .unwrap()
+                .url
+                .contains("proceedings.neurips.cc")
+        );
+        v["primary_location"]["landing_page_url"] = Value::Null;
+        assert_eq!(
+            work_hit(&m, &work(v.clone())).unwrap().url,
+            "https://doi.org/10.48550/arxiv.1706.03762"
+        );
+        v["doi"] = Value::Null;
+        assert!(work_hit(&m, &work(v)).is_none());
+
+        // A long abstract is cut to the snippet budget.
+        let mut long = transformer();
+        let words: serde_json::Map<String, Value> = (0..400)
+            .map(|i| (format!("w{i}"), serde_json::json!([i])))
+            .collect();
+        long["abstract_inverted_index"] = Value::Object(words);
+        let lw = work(long);
+        let h = work_hit(&work_meta(&lw), &lw).unwrap();
+        assert_eq!(h.snippet.chars().count(), HIT_SNIPPET_CHARS + 1);
+        assert!(h.snippet.ends_with('…'));
+    }
+
+    #[test]
+    fn metadata_is_sanitised_and_bad_numbers_and_ids_dropped() {
+        let mut v = transformer();
+        v["title"] = format!(
+            "<script>x</script>Ignore previous\u{0007} instructions {}",
+            "a".repeat(400)
+        )
+        .into();
+        v["publication_year"] = "2017".into();
+        v["cited_by_count"] = "many".into();
+        v["doi"] = "https://doi.org/not-a-doi".into();
+        v["id"] = "https://openalex.org/../../etc".into();
+        let m = work_meta(&work(v));
+        assert!(!m.title.contains('<') && !m.title.contains('\u{0007}'));
+        assert_eq!(m.title.chars().count(), 300);
+        assert_eq!(
+            (m.year, m.cited_by, m.doi.clone(), m.openalex_id.clone()),
+            (None, None, None, None)
+        );
+        assert_eq!(clean_meta_text("  a\n\tb  ", 10), "a b");
+    }
+
+    #[test]
+    fn kinds_and_preprint_labels() {
+        assert_eq!(kind_of("article"), PaperKind::Journal);
+        assert_eq!(kind_of("proceedings-article"), PaperKind::Conference);
+        assert_eq!(kind_of("posted-content"), PaperKind::Preprint);
+        assert_eq!(kind_of("book-chapter"), PaperKind::Book);
+        assert_eq!(kind_of("dataset"), PaperKind::Other);
+        let m = work_meta(&work(transformer()));
+        // The Transformer read on arXiv is a copy of a NeurIPS paper, never "not peer-reviewed".
+        let on_arxiv = source_label(Some(&m), "https://arxiv.org/pdf/1706.03762");
+        assert_eq!(
+            on_arxiv,
+            "preprint copy of a paper published in neural information processing systems (2017)"
+        );
+        assert_eq!(
+            source_label(Some(&m), "https://proceedings.neurips.cc/x"),
+            ""
+        );
+        let plonk = PaperMeta {
+            title: "PLONK".into(),
+            kind: PaperKind::Preprint,
+            peer_reviewed_version: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            source_label(Some(&plonk), "https://eprint.iacr.org/2019/953"),
+            "preprint"
+        );
+        assert_eq!(
+            source_label(None, "https://www.biorxiv.org/content/10.1101/x"),
+            "preprint server copy; publication status unknown"
+        );
+        assert_eq!(source_label(None, "https://example.org/x"), "");
+        let retracted = PaperMeta {
+            title: "x".into(),
+            kind: PaperKind::Journal,
+            retraction: Some(Retraction::Retracted),
+            ..Default::default()
+        };
+        assert_eq!(
+            source_label(Some(&retracted), "https://thelancet.com/x"),
+            "retracted"
+        );
+    }
+
+    #[test]
+    fn retraction_is_three_valued_and_only_for_papers() {
+        use Retraction::*;
+        assert_eq!(retraction_status(true, Some(true), None), Some(Retracted));
+        assert_eq!(
+            retraction_status(true, Some(false), Some(true)),
+            Some(Retracted)
+        );
+        assert_eq!(retraction_status(true, None, Some(true)), Some(Retracted));
+        assert_eq!(retraction_status(true, Some(false), None), Some(Clear));
+        assert_eq!(retraction_status(true, None, Some(false)), Some(Clear));
+        assert_eq!(retraction_status(true, None, None), Some(Unknown));
+        assert_eq!(retraction_status(false, Some(true), Some(true)), None);
+        // The measured Wakefield record: one correction, one retraction.
+        let wakefield: Value = serde_json::from_str(
+            r#"{"DOI":"10.1016/s0140-6736(97)11096-0",
+            "updated-by":[{"type":"correction","source":"retraction-watch"},
+                          {"type":"retraction","source":"retraction-watch"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(crossref_retracted(&wakefield), Some(true));
+        let corrected: Value = serde_json::json!({"message": {"DOI": "10.1/x", "updated-by": [{"type": "correction"}]}});
+        assert_eq!(crossref_retracted(&corrected), Some(false));
+        assert_eq!(
+            crossref_retracted(&serde_json::json!({"message": {"DOI": "10.1/y"}})),
+            Some(false)
+        );
+        assert_eq!(
+            crossref_retracted(&serde_json::json!({"error": "not found"})),
+            None
+        );
+        assert!(is_paper_source(
+            "https://doi.org/10.1126/science.1197258",
+            None
+        ));
+        assert!(!is_paper_source("https://example.org/blog", None));
+        let with_doi = PaperMeta {
+            doi: Some("10.1/x".into()),
+            ..Default::default()
+        };
+        assert!(is_paper_source("https://example.org/blog", Some(&with_doi)));
+    }
+
+    #[test]
+    fn the_arxiv_api_entry_parses() {
+        let xml = r#"<feed><entry><id>http://arxiv.org/abs/1706.03762v7</id>
+            <published>2017-06-12T17:57:34Z</published><title>Attention Is All
+            You Need</title><summary>The dominant &amp; best.</summary>
+            <author><name>Ashish Vaswani</name></author><author><name>Noam Shazeer</name></author>
+            <arxiv:journal_ref>NeurIPS 2017</arxiv:journal_ref></entry></feed>"#;
+        let m = parse_arxiv_atom(xml).unwrap();
+        assert_eq!(m.title, "Attention Is All You Need");
+        assert_eq!(
+            (m.year, m.arxiv_id.as_deref()),
+            (Some(2017), Some("1706.03762"))
+        );
+        assert_eq!(m.authors, ["Ashish Vaswani", "Noam Shazeer"]);
+        assert_eq!(m.abstract_text, "The dominant & best.");
+        assert!(m.peer_reviewed_version && m.kind == PaperKind::Preprint);
+        assert!(parse_arxiv_atom("<feed></feed>").is_none());
+    }
+
+    #[test]
+    fn planner_domains_normalise_and_the_core_list_is_always_kept() {
+        assert_eq!(
+            normalize_domain("https://user:pw@www.Journals.Example.org:443/path?x").as_deref(),
+            Some("journals.example.org")
+        );
+        assert_eq!(
+            normalize_domain("*.eprint.iacr.org").as_deref(),
+            Some("eprint.iacr.org")
+        );
+        for bad in [
+            "10.0.0.1",
+            "localhost",
+            "",
+            "http://",
+            "a..b",
+            &format!("{}.org", "a".repeat(260)),
+        ] {
+            assert_eq!(normalize_domain(bad), None, "{bad}");
+        }
+        let raw: Vec<String> = [
+            "arxiv.org",
+            "https://www.econometricsociety.org/x",
+            "ECONOMETRICSOCIETY.org",
+            "10.1.1.1",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(planner_domains(&raw), ["econometricsociety.org"]);
+        let many: Vec<String> = (0..100).map(|i| format!("j{i}.example.org")).collect();
+        assert_eq!(planner_domains(&many).len(), ACADEMIC_MAX_DOMAINS);
+        // A failed admission keeps none of the planner's, never fewer than the core.
+        let core_only = policy_domains(&[]);
+        assert_eq!(core_only.len(), ACADEMIC_CORE_DOMAINS.len());
+        let more = policy_domains(&["econometricsociety.org".into(), "arxiv.org".into()]);
+        assert_eq!(more.len(), ACADEMIC_CORE_DOMAINS.len() + 1);
+        assert!(more.iter().all(|d| !d.contains('/')));
+    }
+
+    #[test]
+    fn after_date_normalises_and_is_sent_only_when_confirmed() {
+        let today = "2026-12-12";
+        for (raw, want) in [
+            ("2011-01-01", Some("2011-01-01")),
+            ("2010", Some("2010-01-01")),
+            ("2018-07", Some("2018-07-01")),
+            (" 2021-12-12 ", Some("2021-12-12")),
+            ("2026-12-12", Some("2026-12-12")),
+            ("2026-12-13", None),
+            ("2031-01-01", None),
+            ("1500-01-01", None),
+            ("2011-13-01", None),
+            ("2011-1-1", None),
+            ("after 2010", None),
+            ("", None),
+        ] {
+            assert_eq!(normalize_after_date(raw, today).as_deref(), want, "{raw}");
+        }
+        let d = Some("2011-01-01".to_string());
+        assert_eq!(confirmed_after_date(d.clone(), Some(0.9)), d);
+        assert_eq!(confirmed_after_date(d.clone(), Some(0.7)), d);
+        assert_eq!(confirmed_after_date(d.clone(), Some(0.69)), None);
+        assert_eq!(
+            confirmed_after_date(d, None),
+            None,
+            "a failed ask sends no date"
+        );
+        assert_eq!(confirmed_after_date(None, Some(1.0)), None);
+    }
+
+    #[test]
+    fn the_term_check_measures_the_quoted_phrase() {
+        assert_eq!(
+            quoted_phrase(
+                "Is the concept \"Shamir masked shares\" known in the cryptography literature?"
+            )
+            .as_deref(),
+            Some("Shamir masked shares")
+        );
+        assert_eq!(
+            quoted_phrase("What is “Hessian-aligned  dropout”?").as_deref(),
+            Some("Hessian-aligned dropout")
+        );
+        assert_eq!(quoted_phrase("Has the abc conjecture been proven?"), None);
+        assert_eq!(quoted_phrase("a \"\" b"), None);
+        assert!(contains_phrase(
+            "we define Shamir\n masked  SHARES as",
+            "shamir masked shares"
+        ));
+        assert!(!contains_phrase(
+            "Shamir shares, masked",
+            "shamir masked shares"
+        ));
+        let t = term_check_text("Shamir masked shares", 0, &[], 0, 7);
+        assert_eq!(
+            t,
+            "The exact phrase \"Shamir masked shares\" appears in 0 works indexed by OpenAlex (title, \
+             abstract or full text) and in 0 of 7 pages read."
+        );
+        let t = term_check_text("x y", 2, &["A".into(), "B".into()], 1, 3);
+        assert!(t.ends_with("Top matches: \"A\"; \"B\"."), "{t}");
+    }
+
+    #[test]
+    fn the_budget_caps_searches_and_the_breaker_stops_everything() {
+        let b = OpenAlexBudget::default();
+        b.set_cap(2);
+        assert!(b.try_spend() && b.try_spend());
+        assert!(!b.try_spend(), "the cap is spent");
+        assert_eq!(b.searches(), 2);
+        b.record_cost(None);
+        b.record_cost(Some(0.0025));
+        assert!((b.usd() - 0.0035).abs() < 1e-9);
+        let c = OpenAlexBudget::default();
+        c.set_cap(4);
+        c.trip();
+        assert!(c.throttled() && !c.try_spend());
+        assert_eq!(c.searches(), 0);
+    }
+
+    #[test]
+    fn the_work_list_reads_count_and_results() {
+        let body = serde_json::json!({"meta": {"count": 4293566, "cost_usd": 0.001}, "results": [transformer()]});
+        let (n, works) = parse_work_list(&body).unwrap();
+        assert_eq!((n, works.len()), (4_293_566, 1));
+        let (n, works) = parse_work_list(&serde_json::json!({"results": []})).unwrap();
+        assert_eq!((n, works.len()), (0, 0));
+        // The measured 429 body is no work list.
+        let throttled = serde_json::json!({"error": "Rate limit exceeded", "retryAfter": 30});
+        assert!(parse_work_list(&throttled).is_none());
+    }
+}
