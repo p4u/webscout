@@ -1219,7 +1219,10 @@ impl Scholar {
     /// Keep `meta` under `url` and each of its ids.
     pub fn remember(&self, url: &str, meta: &PaperMeta) {
         let Ok(mut m) = self.metas.lock() else { return };
-        let mut keys: Vec<String> = vec![url.to_string()];
+        let mut keys: Vec<String> = Vec::new();
+        if !url.is_empty() {
+            keys.push(url.to_string());
+        }
         keys.extend(meta.openalex_id.clone());
         keys.extend(meta.doi.as_ref().map(|d| format!("doi:{d}")));
         keys.extend(meta.arxiv_id.as_ref().map(|a| format!("arxiv:{a}")));
@@ -1258,7 +1261,9 @@ impl Scholar {
     /// The work a page is: by an id in its url (arXiv, PubMed/PMC, DOI), else
     /// by an exact title match (one billed search). Cached per url.
     pub async fn resolve(&self, url: &str, title: &str) -> Option<PaperMeta> {
-        if let Some(m) = self.cached(url) {
+        if !url.is_empty()
+            && let Some(m) = self.cached(url)
+        {
             return Some(m);
         }
         let ids = ids_from_url(url);

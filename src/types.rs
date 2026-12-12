@@ -447,6 +447,8 @@ pub struct PaperMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldSource {
     pub source_url: String,
+    /// Jev's grounding of the value on that page; 1.0 for a value copied from
+    /// a bibliographic record matched by id or exact title: not a Jev probability.
     pub grounding: f64,
 }
 
