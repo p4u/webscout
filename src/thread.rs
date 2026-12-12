@@ -46,6 +46,9 @@ pub struct ListInfo {
     pub total: usize,
     /// Records rendered into the carried passages.
     pub rendered: usize,
+    /// The list turn's question and its summary: the route question names the
+    /// list even when that turn has left the conversation window.
+    pub summary: String,
 }
 
 /// What a follow-up run carries from the thread it continues.
@@ -159,6 +162,7 @@ impl ThreadContext {
             .iter()
             .find(|(_, r)| r.mission.is_harvest() && !r.records.is_empty())
         {
+            let turn = turn_of(r);
             let rows: Vec<Passage> = list_passages(id, r)
                 .into_iter()
                 .take(CARRIED_PASSAGES)
@@ -171,6 +175,7 @@ impl ThreadContext {
                     .filter_map(rows_of)
                     .map(|(a, b)| b + 1 - a)
                     .sum(),
+                summary: format!("{}: {}", turn.question, turn.answer),
             });
             if !rows.is_empty() {
                 ctx.note_date(r);
@@ -180,7 +185,6 @@ impl ThreadContext {
 
         let mut seen: HashSet<(String, String)> = HashSet::new();
         for (_, r) in recent {
-            let mut used = false;
             for p in &r.evidence {
                 if ctx.passages.len() >= CARRIED_PASSAGES {
                     break;
@@ -189,11 +193,19 @@ impl ThreadContext {
                     continue;
                 }
                 ctx.passages.push(p.clone());
-                used = true;
             }
-            if used {
+        }
+        // A chunk is as old as the first run that held it: a follow-up answered
+        // from carried evidence puts its own date on chunks read earlier.
+        for (_, r) in &walk.runs {
+            let holds = |p: &Passage| seen.contains(&(p.url.clone(), p.text.clone()));
+            if r.evidence.iter().any(holds) {
                 ctx.note_date(r);
             }
+        }
+        // A pruned ancestor may be the run that read them: their age is unknown.
+        if !walk.complete && !seen.is_empty() {
+            ctx.undated = true;
         }
         ctx
     }
@@ -704,6 +716,11 @@ mod tests {
             (list.run_id.as_str(), list.total, list.rendered),
             ("t1", 10, 10)
         );
+        assert_eq!(
+            list.summary,
+            "professional colleges in Aragón with their city: \
+             a list of 10 professional colleges with fields name, city"
+        );
         // List rows first, then pages newest turn first, each (url, text) once.
         assert!(is_list_passage(&ctx.passages[0]));
         let pages: Vec<&str> = ctx
@@ -777,6 +794,7 @@ mod tests {
             run_id: "l".into(),
             total: 120,
             rendered: 120,
+            summary: "professional colleges: a list of 120".into(),
         };
         let kept = &passages[..3];
         assert_eq!(list_coverage(kept, kept, &info), None);
@@ -793,5 +811,24 @@ mod tests {
         // Page passages never count as rows.
         let pages = vec![page("https://a.example", "x")];
         assert_eq!(list_coverage(&pages, &pages, &info), None);
+    }
+
+    #[test]
+    fn a_chunk_carried_through_a_later_turn_keeps_its_first_read_date() {
+        let chunk = page("https://a.example/x", "shared chunk");
+        let mut t1 = answer_run("q1", Some("A."), vec![chunk.clone()]);
+        t1.run_date = Some("2026-12-01".into());
+        let mut t2 = answer_run("and then?", Some("B."), vec![chunk]);
+        t2.follow_up = follow_up_of("t1", "and then?", "What then?");
+        t2.run_date = Some("2026-12-12".into());
+        let load = store(vec![("t1", t1), ("t2", t2.clone())]);
+        let ctx = ThreadContext::from_walk(&parent_walk("t2", &load).unwrap());
+        assert_eq!(ctx.oldest_date.as_deref(), Some("2026-12-01"));
+        assert!(ctx.read_before("2026-12-12"));
+        // The run that first read it was pruned: its age is unknown.
+        let load = store(vec![("t2", t2)]);
+        let ctx = ThreadContext::from_walk(&parent_walk("t2", &load).unwrap());
+        assert!(ctx.undated);
+        assert!(ctx.read_before("2026-12-12"));
     }
 }

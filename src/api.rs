@@ -1792,6 +1792,10 @@ async fn search(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
                     ));
                     st.pending
                         .push_back(result_line(&report, st.format, &content, &st.run_id));
+                    // Logged before the await below: `settle` has disarmed the
+                    // Drop guard, so a disconnect during it would lose the record.
+                    let rec = std::mem::take(&mut st.record).finished(&report);
+                    st.store.stats.append(rec);
                     // Kept like an MCP run, so a follow-up or a `?run=` link
                     // still finds it after a restart. File I/O, so off the
                     // stream's poll path; done before the result line is sent.
@@ -1799,8 +1803,6 @@ async fn search(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
                     let id = st.run_id.clone();
                     let _ = tokio::task::spawn_blocking(move || store.store_run(id, formats)).await;
                     tracing::info!(run_id = %st.run_id, outcome = report.outcome.as_str(), "api run finished");
-                    let rec = std::mem::take(&mut st.record).finished(&report);
-                    st.store.stats.append(rec);
                 }
                 Err(e) => {
                     tracing::warn!(run_id = %st.run_id, error = %e, "api run failed");

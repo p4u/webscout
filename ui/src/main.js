@@ -973,9 +973,12 @@ function hostOf(url) {
   }
 }
 
-/** Webscout's own earlier list: a same-origin path, `/api/runs/<id>/…`. */
+/** Webscout's own earlier list: exactly the CSV download path the server writes. */
 function isEarlierList(url) {
-  return typeof url === 'string' && url.startsWith('/api/runs/');
+  return (
+    typeof url === 'string' &&
+    /^\/api\/runs\/[A-Za-z0-9_-]{1,64}\/download\?format=csv(#rows-\d+-\d+)?$/.test(url)
+  );
 }
 
 /** Only web links become clickable; anything else is shown as text. */

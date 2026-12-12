@@ -1303,8 +1303,8 @@ Zaragoza?". Follow-ups chain, up to 20 runs per conversation.
   conversation.
 - **HTTP**: `POST /api/search` with `"follow_up_of": "<run id>"` beside `query`.
   An unknown or pruned parent is a 404, a malformed id or a conversation already 20
-  runs deep a 400, a parent still running (or one that failed) a 409, all before
-  anything streams. `GET /api/runs/{run_id}/thread` returns
+  runs deep a 400, an MCP search still running, failed or cancelled a 409 (a UI run
+  still in flight is not stored yet: 404), all before anything streams. `GET /api/runs/{run_id}/thread` returns
   `{"turns": [...], "complete": bool}`, oldest first; `complete` is false when the
   oldest turns were pruned.
 - **MCP**: `search` / `start_search` take `follow_up_of: <request_id>`.

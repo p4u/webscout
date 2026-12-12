@@ -277,7 +277,12 @@ fn render_markdown(report: &ScoutReport) -> String {
              from the generative model and contributed nothing.\n"
         );
         for u in &report.quarantined_sources {
-            let _ = writeln!(s, "- <{u}>");
+            // `<…>` autolinks only absolute urls; a relative one reads as a tag.
+            if is_own_list(u) {
+                let _ = writeln!(s, "- {u}");
+            } else {
+                let _ = writeln!(s, "- <{u}>");
+            }
         }
         let _ = writeln!(s);
     }
@@ -749,6 +754,22 @@ mod tests {
         // A plain run prints no such line.
         let plain = render(&sample_marked_answer(), Format::Markdown).unwrap();
         assert!(!plain.contains("Asked as a follow-up"));
+    }
+
+    #[test]
+    fn a_quarantined_list_source_is_plain_text_in_markdown() {
+        let mut r = sample_marked_answer();
+        r.quarantined_sources = vec![
+            "/api/runs/t0/download?format=csv#rows-1-25".into(),
+            "https://evil.example/page".into(),
+        ];
+        let md = render(&r, Format::Markdown).unwrap();
+        assert!(
+            md.contains("- /api/runs/t0/download?format=csv#rows-1-25\n"),
+            "{md}"
+        );
+        assert!(!md.contains("</api/runs/"), "{md}");
+        assert!(md.contains("- <https://evil.example/page>"), "{md}");
     }
 
     /// An answer report whose second sentence was marked by the per-claim check.

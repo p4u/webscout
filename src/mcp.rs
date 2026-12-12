@@ -1237,7 +1237,11 @@ async fn result_for(job: Arc<Job>, args: &Map<String, Value>, wait: u64) -> Valu
             if detail == "full" {
                 tool_json(full_json(&job, &shown))
             } else {
-                tool_text(simple_text(&shown))
+                tool_text(format!(
+                    "{}{}",
+                    simple_text(&shown),
+                    follow_up_hint(&job.id)
+                ))
             }
         }
     }
@@ -1284,6 +1288,14 @@ fn shape(report: &ScoutReport, limit: Option<usize>) -> Shown {
         total,
         complete,
     }
+}
+
+/// Appended to a finished result's plain text, which otherwise never shows
+/// the request_id a follow-up needs.
+fn follow_up_hint(id: &str) -> String {
+    format!(
+        "\n\n(request_id {id}: to ask a follow-up about this result, call search with follow_up_of set to it.)\n"
+    )
 }
 
 /// The result text alone. An empty result says what it means rather than
@@ -1602,5 +1614,12 @@ mod tests {
         assert_eq!(m(json!(500)), MAX_WAIT_SECS);
         assert_eq!(m(json!(-3)), 0);
         assert_eq!(m(json!("7")), 7);
+    }
+
+    #[test]
+    fn a_finished_result_text_names_its_request_id() {
+        let hint = follow_up_hint("abc-1");
+        assert!(hint.contains("request_id abc-1"), "{hint}");
+        assert!(hint.contains("follow_up_of"), "{hint}");
     }
 }
