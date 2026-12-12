@@ -305,33 +305,92 @@ impl Obscura {
     /// document that names all 62 beneficiaries, came back as 627,825 chars
     /// of PDF bytes, screened as binary junk (`has_items` never reached its
     /// 0.12 floor on any chunk), and ten rounds ended empty. See `fetch_pdf`.
-    pub async fn fetch_many(&self, urls: &[String]) -> Vec<PageContent> {
+    ///
+    /// Under the answer path's `bounds`, PDF dumps run beside the scrape, at
+    /// most `PDF_CONCURRENCY` at once: one by one before it, one slow PDF
+    /// cost a quick run 140 s. Pages given up on are added to `timed_out`.
+    pub async fn fetch_many_bounded(
+        &self,
+        urls: &[String],
+        bounds: Option<FetchBounds>,
+        timed_out: &std::sync::atomic::AtomicUsize,
+    ) -> Vec<PageContent> {
+        use futures::stream::{self, StreamExt};
         if urls.is_empty() {
             return Vec::new();
         }
-        let started = std::time::Instant::now();
+        let (pdf_urls, html_urls): (Vec<String>, Vec<String>) =
+            urls.iter().cloned().partition(|u| is_pdf_url(u));
+        let cap = bounds.map_or(PDF_FETCH_TIMEOUT, |b| {
+            b.http_deadline.min(PDF_FETCH_TIMEOUT)
+        });
+        let pdfs = stream::iter(pdf_urls)
+            .map(|url| async move {
+                let started = std::time::Instant::now();
+                let page = self.fetch_pdf(&url, cap).await;
+                log_slow(&url, "pdf-dump", started);
+                if page.is_none() && started.elapsed() >= cap {
+                    timed_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::info!(url = %url, ms = started.elapsed().as_millis(), "pdf dump timed out");
+                }
+                page
+            })
+            .buffer_unordered(PDF_CONCURRENCY)
+            .filter_map(|p| async move { p })
+            .collect::<Vec<PageContent>>();
+        let html = self.render_html(html_urls, bounds, timed_out);
+        let (mut pages, rendered) = futures::join!(pdfs, html);
+        pages.extend(rendered);
+        pages
+    }
 
-        let (pdf_urls, html_urls): (Vec<&String>, Vec<&String>) =
-            urls.iter().partition(|u| is_pdf_url(u));
-        let mut pages: Vec<PageContent> = Vec::new();
-        for url in &pdf_urls {
-            if let Some(p) = self.fetch_pdf(url).await {
-                pages.push(p);
+    /// The HTML half of a fetch. Under `bounds` a small batch renders one URL
+    /// per `scrape` call with the bounded page timeout: `scrape` parses its
+    /// output only when it exits, so one slow page held the others back.
+    async fn render_html(
+        &self,
+        urls: Vec<String>,
+        bounds: Option<FetchBounds>,
+        timed_out: &std::sync::atomic::AtomicUsize,
+    ) -> Vec<PageContent> {
+        if urls.is_empty() {
+            return Vec::new();
+        }
+        let obscura = match bounds {
+            Some(b) => Obscura {
+                timeout: b.page_timeout,
+                ..self.clone()
+            },
+            None => self.clone(),
+        };
+        let mut pages = Vec::new();
+        for batch in render_batches(&urls, bounds.is_some()) {
+            let started = std::time::Instant::now();
+            let got = obscura.render_batch(&batch).await;
+            if let [url] = &batch[..] {
+                log_slow(url, "render", started);
+                if got.is_empty() && started.elapsed() >= obscura.timeout {
+                    timed_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::info!(url = %url, ms = started.elapsed().as_millis(), "page render timed out");
+                }
+            } else if bounds.is_some() && started.elapsed() >= obscura.timeout {
+                // A larger batch: the pages it lost count too.
+                let lost = batch.len().saturating_sub(got.len());
+                timed_out.fetch_add(lost, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(
+                    lost,
+                    ms = started.elapsed().as_millis(),
+                    "pages lost in a slow batch"
+                );
             }
+            pages.extend(got);
         }
-        if html_urls.is_empty() {
-            tracing::info!(
-                requested = urls.len(),
-                read = pages.len(),
-                pdf = pdf_urls.len(),
-                ms = started.elapsed().as_millis(),
-                "page batch read"
-            );
-            return pages;
-        }
-        let urls: Vec<String> = html_urls.into_iter().cloned().collect();
-        let urls = &urls[..];
+        pages
+    }
 
+    /// One `scrape` call over `urls`, returning the pages that rendered text.
+    async fn render_batch(&self, urls: &[String]) -> Vec<PageContent> {
+        let started = std::time::Instant::now();
         let results = match self.scrape(urls, CONTENT_JS).await {
             Ok(r) => r,
             Err(e) => {
@@ -394,14 +453,18 @@ impl Obscura {
     /// `obscura fetch --dump original` streams the HTTP body verbatim with the
     /// same stealth flags as a render, which is what gets a PDF past the bot
     /// protection that guards most public registers. The `%PDF` magic is
-    /// checked before parsing: an anti-bot challenge page is HTML, and one
-    /// retry covers the intermittency of those challenges (measured
-    /// 2026-09-23: three manual fetches of the same CDTI PDF, one challenge,
-    /// two clean). Extraction failures drop the page rather than pass junk
+    /// checked before parsing: an anti-bot challenge page is HTML, and a
+    /// challenged dump is a miss for this round (one attempt: two of 60 s each
+    /// cost a quick run 140 s). Extraction failures drop the page rather than pass junk
     /// downstream — a failed guard is never an open door.
-    async fn fetch_pdf(&self, url: &str) -> Option<PageContent> {
-        let bytes = self.fetch_pdf_bytes(url).await?;
-        match pdf_text(&bytes) {
+    async fn fetch_pdf(&self, url: &str, cap: Duration) -> Option<PageContent> {
+        let bytes = self.fetch_pdf_bytes(url, cap).await?;
+        let (bytes, text) = blocking(move || {
+            let text = pdf_text(&bytes);
+            (bytes, text)
+        })
+        .await?;
+        match text {
             Ok(text) => {
                 tracing::debug!(
                     url = %url,
@@ -425,41 +488,38 @@ impl Obscura {
         }
     }
 
-    /// One PDF's bytes, or `None`. The dump is retried once because the raw
-    /// path cannot solve a challenge itself — it inherits whatever cookies
-    /// the browser session already holds.
-    async fn fetch_pdf_bytes(&self, url: &str) -> Option<Vec<u8>> {
-        for attempt in 0..2 {
-            let mut args = self.global_flags();
-            args.push("fetch".into());
-            args.push("--dump".into());
-            args.push("original".into());
-            args.push(url.to_string());
-            let output = tokio::time::timeout(
-                self.timeout + Duration::from_secs(15),
-                tokio::process::Command::new(&self.bin)
-                    .args(&args)
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .ok()?
-            .ok()?;
-            if !output.status.success() {
-                tracing::debug!(url = %url, attempt, "obscura fetch failed for pdf");
-                continue;
-            }
-            let stdout = output.stdout;
-            // The magic may sit behind a small junk prefix; a full 1 KiB window
-            // covers every producer that prepends download wrappers.
-            if stdout[..stdout.len().min(1024)]
-                .windows(4)
-                .any(|w| w == b"%PDF")
-            {
-                return Some(stdout);
-            }
-            tracing::debug!(url = %url, attempt, bytes = stdout.len(), "pdf fetch returned non-pdf bytes");
+    /// One PDF's bytes, or `None`: one attempt, within `cap`. Two attempts
+    /// of 60 s each made one PDF the whole cost of a quick run (2026-12-12).
+    async fn fetch_pdf_bytes(&self, url: &str, cap: Duration) -> Option<Vec<u8>> {
+        let mut args = self.global_flags();
+        args.push("fetch".into());
+        args.push("--dump".into());
+        args.push("original".into());
+        args.push(url.to_string());
+        let output = tokio::time::timeout(
+            cap,
+            tokio::process::Command::new(&self.bin)
+                .args(&args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !output.status.success() {
+            tracing::debug!(url = %url, "obscura fetch failed for pdf");
+            return None;
         }
+        let stdout = output.stdout;
+        // The magic may sit behind a small junk prefix; a full 1 KiB window
+        // covers every producer that prepends download wrappers.
+        if stdout[..stdout.len().min(1024)]
+            .windows(4)
+            .any(|w| w == b"%PDF")
+        {
+            return Some(stdout);
+        }
+        tracing::debug!(url = %url, bytes = stdout.len(), "pdf fetch returned non-pdf bytes");
         None
     }
 
@@ -520,6 +580,90 @@ impl Obscura {
             )
         })?;
         Ok(parsed.results)
+    }
+}
+
+/// Longest wait for one `obscura fetch --dump` of a PDF.
+const PDF_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// PDF dumps run at once beside a scrape. Each is its own process, not a
+/// second job in one V8; fall back to 1 if rendering is ever affected.
+const PDF_CONCURRENCY: usize = 2;
+
+/// A batch of at most this many URLs renders one URL per `scrape` call on
+/// the answer path.
+const SPLIT_RENDER_MAX: usize = 3;
+
+/// Per-page browser timeout on the answer path.
+pub const ANSWER_PAGE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A page that takes longer than this is logged at info.
+const SLOW_PAGE: Duration = Duration::from_secs(10);
+
+/// The answer path's fetch limits: the plain-HTTP stage (and each PDF dump)
+/// ends at `http_deadline`; the browser gets `page_timeout` per page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchBounds {
+    pub http_deadline: Duration,
+    pub page_timeout: Duration,
+}
+
+/// The `scrape` calls a set of URLs is rendered in.
+fn render_batches(urls: &[String], split_small: bool) -> Vec<Vec<String>> {
+    if split_small && urls.len() <= SPLIT_RENDER_MAX {
+        urls.iter().map(|u| vec![u.clone()]).collect()
+    } else {
+        vec![urls.to_vec()]
+    }
+}
+
+fn log_slow(url: &str, path: &str, started: std::time::Instant) {
+    let ms = started.elapsed().as_millis();
+    if started.elapsed() > SLOW_PAGE {
+        tracing::info!(url = %url, path, ms, "slow page");
+    }
+}
+
+/// CPU-bound parsing off the async workers. A panic in `f` is a miss for
+/// that page, never a crashed run.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::debug!(error = %e, "page parsing failed");
+            None
+        }
+    }
+}
+
+/// Why the plain-HTTP path missed a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpMiss {
+    /// No response, or a non-success status.
+    Status,
+    /// A body that is not what it claims (a bot wall in place of a PDF, or a
+    /// script shell) or that would not parse.
+    Challenge,
+    /// The body did not finish arriving in time.
+    Timeout,
+    /// Over `MAX_HTTP_PDF_BYTES`.
+    TooLarge,
+    /// Neither HTML nor PDF.
+    NotText,
+}
+
+/// A plain-HTTP miss and whether the page is a PDF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Missed {
+    pub kind: HttpMiss,
+    pub pdf: bool,
+}
+
+impl Missed {
+    /// Whether the browser stage should try the page. A PDF that timed out
+    /// mid-body or was too large would be downloaded again, just as slowly.
+    pub(crate) fn to_browser(self) -> bool {
+        !(self.pdf && matches!(self.kind, HttpMiss::Timeout | HttpMiss::TooLarge))
     }
 }
 
@@ -1063,9 +1207,14 @@ impl Backend {
         }
     }
 
-    async fn fetch_many(&self, urls: &[String]) -> Vec<PageContent> {
+    async fn fetch_many_bounded(
+        &self,
+        urls: &[String],
+        bounds: Option<FetchBounds>,
+        timed_out: &std::sync::atomic::AtomicUsize,
+    ) -> Vec<PageContent> {
         match self {
-            Backend::Obscura(o) => o.fetch_many(urls).await,
+            Backend::Obscura(o) => o.fetch_many_bounded(urls, bounds, timed_out).await,
         }
     }
 }
@@ -1106,6 +1255,10 @@ pub struct Fetcher {
     /// Academic answer runs: the empty-batch retry waits the first delay
     /// only, since a narrow policy makes an honestly empty batch likelier.
     short_retry: std::sync::atomic::AtomicBool,
+    /// The answer path's fetch limits; `None` on list runs.
+    bounds: std::sync::RwLock<Option<FetchBounds>>,
+    /// Pages given up on at a deadline or page timeout, over the run.
+    pages_timed_out: std::sync::atomic::AtomicUsize,
 }
 
 /// Pauses before re-running a search batch that came back empty everywhere
@@ -1131,6 +1284,8 @@ impl Fetcher {
             policy: std::sync::RwLock::new(None),
             policy_degraded: std::sync::atomic::AtomicBool::new(false),
             short_retry: std::sync::atomic::AtomicBool::new(false),
+            bounds: std::sync::RwLock::new(None),
+            pages_timed_out: std::sync::atomic::AtomicUsize::new(0),
             http: reqwest::Client::builder()
                 .timeout(timeout)
                 // Sites serve very different markup to something that looks like a
@@ -1370,39 +1525,44 @@ impl Fetcher {
         );
     }
 
+    /// Bound this run's fetches (the answer path); `None` lifts the bounds.
+    pub fn set_bounds(&self, bounds: Option<FetchBounds>) {
+        if let Ok(mut b) = self.bounds.write() {
+            *b = bounds;
+        }
+    }
+
+    fn bounds(&self) -> Option<FetchBounds> {
+        self.bounds.read().ok().and_then(|b| *b)
+    }
+
+    /// Pages given up on at a deadline or page timeout so far.
+    pub fn pages_timed_out(&self) -> usize {
+        self.pages_timed_out
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Fetch every URL, using a browser only where one is needed.
     pub async fn fetch_many(&self, urls: &[String]) -> Vec<PageContent> {
-        use futures::stream::{self, StreamExt};
         if urls.is_empty() {
             return Vec::new();
         }
         let started = std::time::Instant::now();
-
-        let attempts: Vec<(String, Option<PageContent>)> = stream::iter(urls.to_vec())
-            .map(|url| async move {
-                let page = self.try_http(&url).await;
-                (url, page)
-            })
-            .buffer_unordered(self.backend.concurrency().max(4))
-            .collect()
-            .await;
-
-        let mut pages = Vec::new();
-        let mut needs_render = Vec::new();
-        for (url, page) in attempts {
-            match page {
-                Some(p) => pages.push(p),
-                None => needs_render.push(url),
-            }
-        }
+        let bounds = self.bounds();
+        let (mut pages, needs_render) =
+            self.http_stage(urls, bounds.map(|b| b.http_deadline)).await;
         // Which URLs went which way, at debug — see the note in
-        // `Obscura::fetch_many`; the HTTP/rendered split was already counted,
+        // `Obscura::render_batch`; the HTTP/rendered split was already counted,
         // the identities were not.
         tracing::debug!(urls = ?urls, rendering = ?needs_render, "fetch batch split");
 
         let http_count = pages.len();
         if !needs_render.is_empty() {
-            pages.extend(self.backend.fetch_many(&needs_render).await);
+            pages.extend(
+                self.backend
+                    .fetch_many_bounded(&needs_render, bounds, &self.pages_timed_out)
+                    .await,
+            );
         }
 
         tracing::info!(
@@ -1415,17 +1575,74 @@ impl Fetcher {
         pages
     }
 
+    /// The plain-HTTP stage: pages read, and the URLs the browser should
+    /// try. Under `deadline` the stage keeps what finished and hands the rest
+    /// on.
+    async fn http_stage(
+        &self,
+        urls: &[String],
+        deadline: Option<Duration>,
+    ) -> (Vec<PageContent>, Vec<String>) {
+        use futures::stream::{self, StreamExt};
+        let attempts = stream::iter(urls.to_vec())
+            .map(|url| async move {
+                let t = std::time::Instant::now();
+                let page = self.try_http_checked(&url).await;
+                log_slow(&url, "http", t);
+                (url, page)
+            })
+            .buffer_unordered(self.backend.concurrency().max(4));
+        let attempts: Vec<(String, Result<PageContent, Missed>)> = match deadline {
+            Some(d) => attempts.take_until(tokio::time::sleep(d)).collect().await,
+            None => attempts.collect().await,
+        };
+
+        let mut pages = Vec::new();
+        let mut needs_render = Vec::new();
+        let mut settled: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (url, page) in attempts {
+            settled.insert(url.clone());
+            match page {
+                Ok(p) => pages.push(p),
+                Err(m) if m.to_browser() => needs_render.push(url),
+                Err(m) => {
+                    self.pages_timed_out
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::info!(url = %url, miss = ?m.kind, "pdf not sent to the browser");
+                }
+            }
+        }
+        for url in urls.iter().filter(|u| !settled.contains(*u)) {
+            tracing::info!(url = %url, "plain read cut at the fetch deadline; trying the browser");
+            needs_render.push(url.clone());
+        }
+        (pages, needs_render)
+    }
+
     /// Render exactly these URLs with the browser, skipping the HTTP path.
     /// Used when a page passed triage over HTTP and then yielded nothing.
     pub async fn render_many(&self, urls: &[String]) -> Vec<PageContent> {
-        self.backend.fetch_many(urls).await
+        self.backend
+            .fetch_many_bounded(urls, self.bounds(), &self.pages_timed_out)
+            .await
     }
 
+    #[cfg(test)]
     async fn try_http(&self, url: &str) -> Option<PageContent> {
+        self.try_http_checked(url).await.ok()
+    }
+
+    async fn try_http_checked(&self, url: &str) -> Result<PageContent, Missed> {
+        let miss = |kind| Missed { kind, pdf: false };
         let requested_url = url.to_string();
-        let resp = self.http.get(url).send().await.ok()?;
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| miss(HttpMiss::Status))?;
         if !resp.status().is_success() {
-            return None;
+            return Err(miss(HttpMiss::Status));
         }
         let ct = resp
             .headers()
@@ -1442,31 +1659,43 @@ impl Fetcher {
         // any GET returns (measured 2026-09-23). The browser path stays as the
         // fallback for PDFs behind a bot wall, which is what it was built for.
         if ct.contains("application/pdf") || is_pdf_url(url) {
-            return self.try_http_pdf(url, resp).await;
+            return self
+                .try_http_pdf(url, resp)
+                .await
+                .map_err(|kind| Missed { kind, pdf: true });
         }
         if !ct.contains("text/html") && !ct.contains("application/xhtml") {
-            return None;
+            return Err(miss(HttpMiss::NotText));
         }
 
         let final_url = resp.url().to_string();
-        let body = resp.bytes().await.ok()?;
-        let html = decode_html(&body, &ct);
-        let text = html_to_text(&html);
-
-        // Thin text alongside substantial markup is the signature of a JavaScript
-        // shell. Err toward rendering: a wrong "this is fine" loses the page.
-        if text.len() < 1200 && html.len() > 2_000 {
-            return None;
-        }
-
-        Some(PageContent {
-            title: extract_title(&html),
-            links: extract_links(&html, &final_url),
-            url: final_url,
-            requested_url,
-            text,
-            rendered: false,
+        let body = resp.bytes().await.map_err(|e| {
+            miss(if e.is_timeout() {
+                HttpMiss::Timeout
+            } else {
+                HttpMiss::Status
+            })
+        })?;
+        let page = blocking(move || {
+            let html = decode_html(&body, &ct);
+            let text = html_to_text(&html);
+            // Thin text alongside substantial markup is the signature of a JavaScript
+            // shell. Err toward rendering: a wrong "this is fine" loses the page.
+            if text.len() < 1200 && html.len() > 2_000 {
+                return None;
+            }
+            Some(PageContent {
+                title: extract_title(&html),
+                links: extract_links(&html, &final_url),
+                url: final_url,
+                requested_url,
+                text,
+                rendered: false,
+            })
         })
+        .await
+        .flatten();
+        page.ok_or(miss(HttpMiss::Challenge))
     }
 
     /// The body of a response already known to be (or to claim to be) a PDF.
@@ -1475,7 +1704,11 @@ impl Fetcher {
     /// URL to the browser path: an anti-bot challenge served in place of the
     /// document is HTML, fails the `%PDF` magic, and is exactly the case the
     /// browser's stealth session exists for.
-    async fn try_http_pdf(&self, url: &str, resp: reqwest::Response) -> Option<PageContent> {
+    async fn try_http_pdf(
+        &self,
+        url: &str,
+        resp: reqwest::Response,
+    ) -> Result<PageContent, HttpMiss> {
         // Bound memory before reading: a register's scanned annual report can
         // run to hundreds of megabytes, and nothing past the first pages of a
         // document that size is going to be screened anyway.
@@ -1483,22 +1716,33 @@ impl Fetcher {
             .content_length()
             .is_some_and(|n| n > MAX_HTTP_PDF_BYTES)
         {
-            tracing::debug!(url = %url, "pdf over the plain-HTTP size bound; leaving it to the browser");
-            return None;
+            tracing::debug!(url = %url, "pdf over the plain-HTTP size bound");
+            return Err(HttpMiss::TooLarge);
         }
         let final_url = resp.url().to_string();
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.len() as u64 > MAX_HTTP_PDF_BYTES
-            || !bytes[..bytes.len().min(1024)]
-                .windows(4)
-                .any(|w| w == b"%PDF")
-        {
-            return None;
+        let bytes = resp.bytes().await.map_err(|e| {
+            if e.is_timeout() {
+                HttpMiss::Timeout
+            } else {
+                HttpMiss::Status
+            }
+        })?;
+        if bytes.len() as u64 > MAX_HTTP_PDF_BYTES {
+            return Err(HttpMiss::TooLarge);
         }
-        match pdf_text(&bytes) {
+        if !bytes[..bytes.len().min(1024)]
+            .windows(4)
+            .any(|w| w == b"%PDF")
+        {
+            return Err(HttpMiss::Challenge);
+        }
+        let text = blocking(move || pdf_text(&bytes))
+            .await
+            .ok_or(HttpMiss::Challenge)?;
+        match text {
             Ok(text) => {
-                tracing::debug!(url = %url, bytes = bytes.len(), chars = text.len(), "pdf extracted over http");
-                Some(PageContent {
+                tracing::debug!(url = %url, chars = text.len(), "pdf extracted over http");
+                Ok(PageContent {
                     title: pdf_title(&final_url),
                     url: final_url,
                     requested_url: url.to_string(),
@@ -1509,7 +1753,7 @@ impl Fetcher {
             }
             Err(reason) => {
                 tracing::debug!(url = %url, reason = %reason, "pdf over http could not be read");
-                None
+                Err(HttpMiss::Challenge)
             }
         }
     }
@@ -2691,6 +2935,61 @@ mod tests {
         )
         .await;
         assert!(plain_fetcher().try_http(&url).await.is_none());
+    }
+
+    /// A PDF that timed out mid-body or was too large is not downloaded
+    /// again by the browser; every other miss is.
+    #[test]
+    fn a_slow_or_huge_pdf_is_not_sent_to_the_browser() {
+        let m = |kind, pdf| Missed { kind, pdf };
+        assert!(!m(HttpMiss::Timeout, true).to_browser());
+        assert!(!m(HttpMiss::TooLarge, true).to_browser());
+        assert!(m(HttpMiss::Challenge, true).to_browser());
+        assert!(m(HttpMiss::Status, true).to_browser());
+        assert!(m(HttpMiss::Timeout, false).to_browser());
+        assert!(m(HttpMiss::NotText, false).to_browser());
+    }
+
+    #[test]
+    fn a_small_answer_batch_renders_one_url_per_scrape_call() {
+        let urls: Vec<String> = (0..3).map(|i| format!("https://e.org/{i}")).collect();
+        assert_eq!(render_batches(&urls, true).len(), 3);
+        assert_eq!(render_batches(&urls, false), vec![urls.clone()]);
+        let four: Vec<String> = (0..4).map(|i| format!("https://e.org/{i}")).collect();
+        assert_eq!(render_batches(&four, true), vec![four.clone()]);
+    }
+
+    #[tokio::test]
+    async fn a_parser_panic_off_the_workers_is_a_miss() {
+        let got: Option<u8> = blocking(|| panic!("parser blew up")).await;
+        assert_eq!(got, None);
+        assert_eq!(blocking(|| 7u8).await, Some(7));
+    }
+
+    /// The deadline keeps the page that answered and hands the one that did
+    /// not to the browser stage.
+    #[tokio::test]
+    async fn the_http_deadline_keeps_what_finished_and_hands_on_the_rest() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = format!("<html><body>{}</body></html>", "Plain text. ".repeat(200));
+        let fast = serve_once("text/html", body.into_bytes(), "/fast").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow = format!("http://{}/slow", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            }
+        });
+        let urls = vec![fast.clone(), slow.clone()];
+        let (pages, to_browser) = plain_fetcher()
+            .http_stage(&urls, Some(Duration::from_millis(1500)))
+            .await;
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].requested_url, fast);
+        assert_eq!(to_browser, vec![slow]);
     }
 
     #[test]

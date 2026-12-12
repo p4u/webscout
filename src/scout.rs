@@ -6906,6 +6906,7 @@ impl Scout {
         }
         report.stats.elapsed_secs = started.elapsed().as_secs_f64();
         report.stats.cost_usd = report.stats.total_cost_usd();
+        report.stats.pages_timed_out = self.fetcher.pages_timed_out();
         report.stats.stage_ms = self.timings.snapshot();
 
         self.emit_progress(
@@ -11521,6 +11522,13 @@ impl Scout {
             .flatten();
         let mut phrase_pages: HashMap<String, bool> = HashMap::new();
         self.scholar.budget.reserve_one(phrase.is_some());
+        self.fetcher.set_bounds(Some(crate::browser::FetchBounds {
+            http_deadline: self.t().answer_fetch_deadline,
+            page_timeout: self
+                .t()
+                .page_timeout
+                .min(crate::browser::ANSWER_PAGE_TIMEOUT),
+        }));
 
         // A follow-up's carried passages, re-screened against this question,
         // seed the pool. `seen_urls` is not seeded: the same page may answer

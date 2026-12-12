@@ -534,6 +534,9 @@ pub struct Tunables {
     // --- Concurrency and transport ---
     pub concurrency: usize,
     pub page_timeout: Duration,
+    /// Answer path: the plain-HTTP stage and each PDF dump end here; pages
+    /// unread go to the browser (one slow PDF cost a quick run 140 s).
+    pub answer_fetch_deadline: Duration,
     pub http_timeout: Duration,
     pub max_retries: usize,
 
@@ -714,6 +717,7 @@ impl Default for Tunables {
 
             concurrency: 8,
             page_timeout: Duration::from_secs(45),
+            answer_fetch_deadline: Duration::from_secs(30),
             http_timeout: Duration::from_secs(180),
             max_retries: 4,
 

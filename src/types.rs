@@ -1203,6 +1203,11 @@ pub struct Stats {
     /// page-reader API charges are not metered.
     #[serde(default)]
     pub cost_usd: Option<f64>,
+
+    /// Pages given up on at the answer path's fetch deadline or browser page
+    /// timeout, and PDFs too slow or large to send to the browser.
+    #[serde(default)]
+    pub pages_timed_out: usize,
 }
 
 impl Stats {
