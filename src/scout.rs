@@ -3660,21 +3660,26 @@ const TERM_CHECK_MISSING_NOTE: &str = "The literature index could not be consult
 
 /// How the term check ended.
 enum TermCheck {
-    /// The count is evidence for this question.
+    /// The count, as evidence for this question.
     Kept(Passage),
-    /// Measured, but Jev's screen read the count as no help with this
-    /// question: the quoted phrase is a title, not a term asked about.
-    NotEvidence,
-    /// OpenAlex could not be asked, or the passage could not be screened.
+    /// OpenAlex could not be asked.
     Failed,
 }
 
-/// A screened term-check passage as its ending.
-fn term_outcome(kept: Option<Passage>, quarantined: usize) -> TermCheck {
-    match kept {
-        Some(p) => TermCheck::Kept(p),
-        None if quarantined > 0 => TermCheck::Failed,
-        None => TermCheck::NotEvidence,
+/// The term check as an evidence passage, built in code and never screened:
+/// its text is the request's phrase, OpenAlex's count and titles that passed
+/// the metadata screen. Screened, a zero count was dropped as answering
+/// neither "definition" nor "origin" and C2x ended `empty` (round 3).
+fn term_check_passage(url: &str, text: String, parts: usize) -> Passage {
+    Passage {
+        url: url.to_string(),
+        title: "Term check (OpenAlex index)".into(),
+        text,
+        supports: 1.0,
+        injection: 0.0,
+        currency: 1.0,
+        part_support: vec![1.0; parts],
+        origin: PassageOrigin::TermCheck,
     }
 }
 
@@ -11245,8 +11250,6 @@ impl Scout {
                     }
                     evidence.push(p);
                 }
-                // Nothing is said: the count is not what this question asks.
-                TermCheck::NotEvidence => {}
                 TermCheck::Failed => term_ran = Some(false),
             }
         }
@@ -12593,13 +12596,10 @@ impl Scout {
         )
         .map(|u| u.to_string())
         .unwrap_or_default();
-        let g = self
-            .screen_fallback(mission, &url, "Term check", &text, PassageOrigin::TermCheck)
-            .await;
-        let quarantined = g.quarantined_chunks;
+        let parts = answer_parts(mission).len();
         (
-            term_outcome(g.passages.into_iter().next(), quarantined),
-            withheld + quarantined,
+            TermCheck::Kept(term_check_passage(&url, text, parts)),
+            withheld,
         )
     }
 
@@ -23585,12 +23585,17 @@ mod tests {
     }
 
     #[test]
-    fn the_term_check_has_three_endings() {
-        let kept = passage("https://api.openalex.org/works", 40);
-        assert!(matches!(term_outcome(Some(kept), 0), TermCheck::Kept(_)));
-        // Screened as no help (a quoted title): not a failure, nothing capped.
-        assert!(matches!(term_outcome(None, 0), TermCheck::NotEvidence));
-        assert!(matches!(term_outcome(None, 1), TermCheck::Failed));
+    fn the_term_check_is_always_evidence_labelled_as_an_index_count() {
+        let text = crate::scholar::term_check_text("quorum-gated autophagy", 0, &[], 0, 3);
+        let p = term_check_passage("https://api.openalex.org/works?search=x", text, 2);
+        assert_eq!(p.origin, PassageOrigin::TermCheck);
+        assert_eq!(
+            p.part_support.len(),
+            2,
+            "one per answer part, so no part drops it"
+        );
+        assert!(p.text.contains("appears in 0 works"));
+        assert!(p.origin.label().unwrap().contains("index"));
     }
 
     #[test]

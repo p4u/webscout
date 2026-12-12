@@ -392,7 +392,7 @@ impl PassageOrigin {
             PassageOrigin::Page => None,
             PassageOrigin::Excerpt => Some("excerpts only: the paper's body was not read"),
             PassageOrigin::Abstract => Some("abstract only: the paper's body was not read"),
-            PassageOrigin::TermCheck => Some("term check"),
+            PassageOrigin::TermCheck => Some("index count: built from OpenAlex's own counts"),
         }
     }
 }
