@@ -3467,6 +3467,22 @@ fn answer_part_question(field: &str) -> Value {
     }
 }
 
+/// A part question that a zero term-check count also settles: no indexed work
+/// uses the term, so none defines or introduced it (C2x stayed `partial` on
+/// "origin paper" after answering exactly that, fix round 4).
+fn term_check_settles_part(mut q: Value) -> Value {
+    if let Some(yes) = q.pointer_mut("/criteria/true")
+        && let Some(t) = yes.as_str()
+    {
+        *yes = Value::String(format!(
+            "{t} A term check counting zero indexed works with the exact term settles a part \
+             asking what the term means or which paper introduced or defined it: no indexed \
+             work uses it."
+        ));
+    }
+    q
+}
+
 /// The injection noul about the state key `target`: one wording for page
 /// passages (`screen_passages`) and for a follow-up's earlier answers.
 fn injection_question(target: &str) -> Value {
@@ -6814,6 +6830,10 @@ impl Scout {
              filter \"was awarded grants in X\", never \"awarded grants in X\" \
              without the auxiliary — a bare participle grafts onto the item as \
              an active verb and names the grantor instead of the recipient. \
+             Alternatives the items are drawn from are ONE filter joined by \
+             \"or\": \"the paper introducing each version (A, B, C)\" → \
+             [\"introduced A, B or C\"], never one filter per alternative, \
+             which every item would fail but one. \
              NEVER return code, comparisons, \
              field==value pairs, JSON, placeholders, or snake_case identifiers. \
              Do NOT emit strings like `entity_type == 'Ayuntamiento'`, \
@@ -9079,7 +9099,11 @@ impl Scout {
                         "Round {round}: steer satisfied={:.2} exhausted={:.2} bottleneck={}",
                         s.satisfied, s.exhausted, s.bottleneck
                     ));
-                    if s.satisfied >= 0.7 {
+                    // Jev's satisfied waits for the landmarks' sources like the
+                    // target does: L1 read 0.70 with Groth16's pages unread.
+                    if s.satisfied >= 0.7
+                        && list_may_stop_on_target(named_todo.len(), citation_unread, can_search)
+                    {
                         auto_satisfied = true;
                         stop = "Jev judged the list satisfied";
                         break;
@@ -12136,8 +12160,14 @@ impl Scout {
             .iter()
             .enumerate()
             .flat_map(|(i, f)| {
+                let part = answer_part_question(f);
+                let part = if term_check {
+                    term_check_settles_part(part)
+                } else {
+                    part
+                };
                 [
-                    (format!("part{i}"), answer_part_question(f)),
+                    (format!("part{i}"), part),
                     (format!("derive{i}"), answer_derivable_question(f)),
                 ]
             })
@@ -21599,6 +21629,19 @@ mod tests {
     /// passage's `source` be the answer, or no evidence could ever satisfy it.
     #[test]
     fn a_url_part_may_be_satisfied_by_the_source_itself() {
+        let settled = term_check_settles_part(answer_part_question("origin_paper"));
+        assert!(
+            settled["criteria"]["true"]
+                .as_str()
+                .unwrap()
+                .contains("counting zero indexed works")
+        );
+        assert!(
+            !answer_part_question("origin_paper")["criteria"]["true"]
+                .as_str()
+                .unwrap()
+                .contains("term check")
+        );
         let q = answer_part_question("url").to_string();
         assert!(q.contains("`source`"), "{q}");
         assert!(q.contains("own page"), "{q}");

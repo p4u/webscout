@@ -575,13 +575,20 @@ fn has_author(w: &Work, surname: &str) -> bool {
     })
 }
 
-/// Is `w` the paper a planner named, by code alone: equal main titles, a year
-/// within two, and the surname among the first authors when one was named. A
-/// one-word main title with no author must match whole.
+/// Is `w` the paper a planner named, by code alone: a year within two, and the
+/// whole title equal, or the main title equal with the named surname among the
+/// first authors (a one-word main title with no author must match whole).
 pub fn named_match(title: &str, year: Option<u32>, author: Option<&str>, w: &Work) -> bool {
     let found = w.title.as_deref().unwrap_or_default();
     let main = main_title(title);
-    if main.is_empty() || main != main_title(found) {
+    // A named title may also lack the found one's leading name: "Transparent
+    // Succinct Arguments for R1CS" is "Aurora: Transparent …" (L1, round 3).
+    let after_name = found
+        .split_once(':')
+        .map(|(_, rest)| normalize_work_title(rest))
+        .unwrap_or_default();
+    let by_tail = !after_name.is_empty() && after_name == normalize_work_title(title);
+    if main.is_empty() || (main != main_title(found) && !by_tail) {
         return false;
     }
     let found_year = w
@@ -601,9 +608,14 @@ pub fn named_match(title: &str, year: Option<u32>, author: Option<&str>, w: &Wor
         .unwrap_or_default()
         .trim()
         .contains(char::is_whitespace);
+    // A whole-title match needs no author: the planner swapped L5's authors
+    // between real titles (Callaway on Goodman-Bacon's paper, fix round 4).
+    if normalize_work_title(title) == normalize_work_title(found) {
+        return true;
+    }
     match author {
         Some(a) => has_author(w, a),
-        None => !one_word || normalize_work_title(title) == normalize_work_title(found),
+        None => !one_word,
     }
 }
 
@@ -2217,37 +2229,44 @@ impl Scholar {
         Some(self.keep(url, meta))
     }
 
-    /// A planner-named paper (one billed search): `title.search` on the main
-    /// title within two years of the named one, checked by `pick_named`. The
-    /// whole title missed half of round 3's landmarks (19 of 40 found).
+    /// A planner-named paper: `title.search` on the whole title, then on the
+    /// main title alone (a variant subtitle), within two years, checked by
+    /// `pick_named`. The main title first drowned "Sonic" in 5,214 namesakes.
     pub async fn find_named(&self, title: &str, year: Option<u32>, author: Option<&str>) -> Named {
         let cut = [":", " - ", " – ", " — "]
             .iter()
             .filter_map(|sep| title.find(sep))
             .min()
             .unwrap_or(title.len());
-        let q = normalize_title_query(&title[..cut]);
-        let q = if q.is_empty() {
-            normalize_title_query(title)
-        } else {
-            q
-        };
-        let mut filter = format!("title.search:{q}");
-        if let Some(y) = year {
-            filter.push_str(&format!(
-                ",publication_year:{}-{}",
-                y.saturating_sub(2),
-                y + 2
-            ));
+        let mut queries = vec![normalize_title_query(title)];
+        let main = normalize_title_query(&title[..cut]);
+        if !main.is_empty() && main != queries[0] {
+            queries.push(main);
         }
-        let Some((_, works)) = self.search("", Some(&filter), None, 1, 10).await else {
-            return Named::Unasked;
-        };
-        let Some(w) = pick_named(title, year, author, &works) else {
-            return Named::Missing;
-        };
-        let link = w.link().unwrap_or_default();
-        Named::Found(Box::new(self.complete(&link, w).await))
+        let mut answered = false;
+        for q in queries.iter().filter(|q| !q.is_empty()) {
+            let mut filter = format!("title.search:{q}");
+            if let Some(y) = year {
+                filter.push_str(&format!(
+                    ",publication_year:{}-{}",
+                    y.saturating_sub(2),
+                    y + 2
+                ));
+            }
+            let Some((_, works)) = self.search("", Some(&filter), None, 1, 10).await else {
+                continue;
+            };
+            answered = true;
+            if let Some(w) = pick_named(title, year, author, &works) {
+                let link = w.link().unwrap_or_default();
+                return Named::Found(Box::new(self.complete(&link, w).await));
+            }
+        }
+        if answered {
+            Named::Missing
+        } else {
+            Named::Unasked
+        }
     }
 
     /// The published version of a preprint or working paper (one billed search):
@@ -3200,9 +3219,15 @@ mod tests {
             "three years apart"
         );
         assert!(
-            !named_match(t, Some(2016), Some("Parno"), &groth),
-            "another first author"
+            named_match(t, Some(2016), Some("Parno"), &groth),
+            "a whole title needs no author"
         );
+        let loose = "On the size of pairing-based non-interactive arguments: a note";
+        assert!(
+            !named_match(loose, Some(2016), Some("Parno"), &groth),
+            "a main-title match needs it"
+        );
+        assert!(named_match(loose, Some(2016), Some("Groth"), &groth));
         // A variant subtitle still matches on the main title.
         let pin = w(
             "Pinocchio: nearly practical verifiable computation",
@@ -3274,6 +3299,24 @@ mod tests {
         let got = pick_named(t, Some(2016), Some("Groth"), &works).unwrap();
         assert_eq!(got.openalex_id().as_deref(), Some("W900"));
         assert!(pick_named(t, Some(2010), None, &works).is_none());
+        let aurora = w(
+            "Aurora: Transparent Succinct Arguments for R1CS",
+            2019,
+            &["Eli Ben-Sasson"],
+            479,
+        );
+        assert!(named_match(
+            "Transparent Succinct Arguments for R1CS",
+            Some(2019),
+            Some("Ben-Sasson"),
+            &aurora
+        ));
+        assert!(!named_match(
+            "Transparent Succinct Arguments",
+            Some(2019),
+            None,
+            &aurora
+        ));
     }
 
     #[test]
