@@ -3000,6 +3000,11 @@ a.source__title:hover {
   color: var(--muted);
 }
 
+/* The card is a stretching flex column: keep the badge a pill, as in the live turn. */
+.turn > .outcome {
+  align-self: flex-start;
+}
+
 .turn__sources summary {
   cursor: pointer;
   font-size: 14px;

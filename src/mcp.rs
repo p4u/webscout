@@ -846,12 +846,12 @@ fn launch(app: &Arc<AppState>, args: &Map<String, Value>) -> Result<Arc<Job>, Va
     };
 
     // Refused before anything runs: only a finished search can be continued.
-    // Reads at most twenty small reports inline, since `launch` is synchronous.
+    // `launch` is synchronous, so the report reads leave the async worker here.
     let thread = match args.get("follow_up_of") {
         None | Some(Value::Null) => None,
         Some(Value::String(id)) => {
             let id = id.trim();
-            match app.follow_up_context(id) {
+            match tokio::task::block_in_place(|| app.follow_up_context(id)) {
                 Ok(ctx) => Some(ctx),
                 Err(r) => return Err(tool_error(r.message(id))),
             }
@@ -1237,8 +1237,13 @@ async fn result_for(job: Arc<Job>, args: &Map<String, Value>, wait: u64) -> Valu
             if detail == "full" {
                 tool_json(full_json(&job, &shown))
             } else {
+                let read_as = report
+                    .follow_up
+                    .as_ref()
+                    .map(|f| format!("(Asked as a follow-up; answered as: {})\n\n", f.standalone))
+                    .unwrap_or_default();
                 tool_text(format!(
-                    "{}{}",
+                    "{read_as}{}{}",
                     simple_text(&shown),
                     follow_up_hint(&job.id)
                 ))
