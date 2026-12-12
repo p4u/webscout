@@ -3731,22 +3731,42 @@ fn retracted_only_claims(
         .collect()
 }
 
-/// The `[n]` citation numbers in a text.
-fn citations_in(text: &str) -> Vec<usize> {
+/// One bracketed citation: `[2]`, `[1, 3]`, `[1–4]` (any dash).
+fn citation_regex() -> &'static regex::Regex {
     static CITE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re =
-        CITE.get_or_init(|| regex::Regex::new(r"\[(\d+(?:\s*,\s*\d+)*)\]").expect("static regex"));
-    let mut out: Vec<usize> = re
-        .captures_iter(text)
-        .flat_map(|c| {
-            c[1].split(',')
-                .filter_map(|n| n.trim().parse().ok())
-                .collect::<Vec<usize>>()
-        })
-        .collect();
+    CITE.get_or_init(|| {
+        regex::Regex::new(r"\[(\d+(?:\s*[-–—]\s*\d+)?(?:\s*,\s*\d+(?:\s*[-–—]\s*\d+)?)*)\]")
+            .expect("static regex")
+    })
+}
+
+/// Longest citation range expanded; a wider one is read as its two ends.
+const MAX_CITATION_RANGE: usize = 50;
+
+/// The `[n]` citation numbers in a text, ranges expanded.
+fn citations_in(text: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for c in citation_regex().captures_iter(text) {
+        for item in c[1].split(',') {
+            let mut ends = item
+                .split(['-', '–', '—'])
+                .filter_map(|n| n.trim().parse::<usize>().ok());
+            match (ends.next(), ends.next()) {
+                (Some(a), Some(b)) if a <= b && b - a <= MAX_CITATION_RANGE => out.extend(a..=b),
+                (Some(a), Some(b)) => out.extend([a, b]),
+                (Some(a), None) => out.push(a),
+                _ => {}
+            }
+        }
+    }
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// `text` with its bracketed citations removed.
+fn strip_citations(text: &str) -> String {
+    citation_regex().replace_all(text, "").into_owned()
 }
 
 /// An answer citing a paper whose retraction status is unknown is at most
@@ -3870,6 +3890,28 @@ pub(crate) const STALE_FLOOR: f64 = 0.5;
 /// report says so, and the writer is told to show the disagreement rather
 /// than pick a side. One constant for both so they cannot drift apart.
 pub(crate) const CONFLICT_FLOOR: f64 = 0.55;
+
+/// Told to the writer when `pick_most_recent` put a passage first. The old
+/// wording ("date the answer with what passage [1] establishes") made the
+/// writer open with a page's modification date (2026-12-12, CRM -4).
+const RECENCY_WRITER_NOTE: &str = "Passage [1] is the most recent statement about the \
+     subject: use it for what is current, and follow it where the passages disagree. Do not \
+     mention this ranking, and do not report a page's publication or modification date unless \
+     the question asks for it.";
+
+/// The writer's layout rules: the CRM profile runs came back as a table, a
+/// numbered list or bullets, and one opened with how the sources were weighed.
+fn answer_format_note(parts: usize) -> String {
+    let list = if parts >= 2 {
+        "Answer as a numbered list, one item per requested part, in the order asked; no \
+         tables.\n"
+    } else {
+        ""
+    };
+    format!(
+        "{list}Begin with the answer itself; never describe how the sources were chosen or weighed.\n"
+    )
+}
 
 /// What the writer is told when Jev finds the sources in conflict.
 ///
@@ -4082,26 +4124,33 @@ fn answer_admits_a_gap(answer: &str) -> bool {
     // downgraded two complete ICAB answers (measured 2026-10-02, gpt-6-luna
     // as writer). Judged per sentence, with citation markers removed: a
     // gap names no number and no address.
-    static CITE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let cite = CITE
-        .get_or_init(|| regex::Regex::new(r"\[\d+(?:\s*[,\]\[]\s*\d+)*\]").expect("static regex"));
     answer
         .split('\n')
         .flat_map(|line| line.split(". "))
-        .map(|t| cite.replace_all(t, "").to_lowercase())
+        .map(|t| strip_citations(t).to_lowercase())
         .filter(|t| !t.trim().is_empty())
-        .any(|t| {
-            GAP_MARKERS.iter().any(|m| t.contains(m))
-                && !t.chars().any(|c| c.is_ascii_digit())
-                && !t.contains('@')
-        })
+        .any(|t| states_a_gap(&t))
+}
+
+/// A lowercased, citation-free sentence naming a gap in the sources and no
+/// value (no digit, no address).
+fn states_a_gap(t: &str) -> bool {
+    GAP_MARKERS.iter().any(|m| t.contains(m))
+        && !t.chars().any(|c| c.is_ascii_digit())
+        && !t.contains('@')
 }
 
 /// Phrases with which the writer says a part of the question went
 /// unanswered; `is_meta_claim` and `answer_admits_a_gap` share them.
+/// Each names the sources: "not found in the member list" is a resolved
+/// negative, a claim about the world, and stays checked.
 const GAP_MARKERS: &[&str] = &[
     "not found in the sources",
     "not stated in the sources",
+    "not found in the supplied sources",
+    "not found in the provided sources",
+    "not stated in the supplied sources",
+    "not stated in the provided sources",
     "sources do not",
     "sources don't",
     "none of the sources",
@@ -4116,8 +4165,9 @@ const GAP_MARKERS: &[&str] = &[
 /// which is what `missing_parts_writer_note` tells the writer to say. Both
 /// used to be checked as claims and came back `[unsupported]` — correctly,
 /// since no evidence item states them, and uselessly, since there is nothing
-/// in them to support (measured 2026-09-30, ICAB). A sentence with a
-/// citation marker is always checked.
+/// in them to support (measured 2026-09-30, ICAB). A cited gap is meta too
+/// ("Not found in the sources. [8][10]" came back unsupported in table rows),
+/// unless a `;` adds a second clause, which may assert something.
 fn is_meta_claim(text: &str) -> bool {
     let plain = text.trim_end_matches(['*', '_', ' ']);
     // A Markdown heading ("# Profile of ICAB") is a title, not a claim:
@@ -4126,12 +4176,41 @@ fn is_meta_claim(text: &str) -> bool {
     if plain.ends_with(':') || plain.trim_start().starts_with('#') {
         return true;
     }
-    let cited = text.contains('[') && text.chars().any(|c| c.is_ascii_digit());
-    if cited {
-        return false;
+    let stripped = strip_citations(text);
+    if stripped != text {
+        return !stripped.contains(';') && states_a_gap(&stripped.to_lowercase());
     }
     let lower = text.to_lowercase();
     GAP_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// A Markdown table's delimiter row: `|---|:--:|`.
+fn is_table_delimiter(line: &str) -> bool {
+    let t = line.trim();
+    t.contains('|') && t.contains('-') && t.chars().all(|c| matches!(c, '|' | ':' | '-' | ' '))
+}
+
+/// Byte ranges of table delimiter rows and of the header row above each: a
+/// header asserts nothing and was marked unsupported (2026-12-12, CRM -8).
+fn table_scaffold_lines(answer: &str) -> Vec<(usize, usize)> {
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut at = 0usize;
+    for l in answer.split('\n') {
+        lines.push((at, l));
+        at += l.len() + 1;
+    }
+    let mut out = Vec::new();
+    for (i, (start, l)) in lines.iter().enumerate() {
+        if is_table_delimiter(l) {
+            out.push((*start, start + l.len()));
+            if let Some((hs, h)) = i.checked_sub(1).map(|j| lines[j])
+                && h.trim_start().starts_with('|')
+            {
+                out.push((hs, hs + h.len()));
+            }
+        }
+    }
+    out
 }
 
 pub fn split_claims(answer: &str) -> Vec<Claim> {
@@ -4182,6 +4261,7 @@ pub fn split_claims(answer: &str) -> Vec<Claim> {
     }
     cuts.push(len);
 
+    let scaffold = table_scaffold_lines(answer);
     let mut out = Vec::new();
     let mut start = 0usize;
     for cut in cuts {
@@ -4205,6 +4285,9 @@ pub fn split_claims(answer: &str) -> Vec<Claim> {
         }
         let lead = raw.len() - raw.trim_start().len();
         let cstart = cut - raw.len() + lead;
+        if scaffold.iter().any(|&(a, b)| cstart >= a && cstart < b) {
+            continue;
+        }
         out.push(Claim {
             text: trimmed.to_string(),
             start: cstart,
@@ -4386,6 +4469,7 @@ pub(crate) fn mark_unsupported(answer: &str, claims: &[Claim], unsupported: &[us
         .filter_map(|&i| claims.get(i))
         .map(|c| c.end)
         .filter(|&e| e <= answer.len() && answer.is_char_boundary(e))
+        .map(|e| inside_table_row(answer, e))
         .collect();
     ends.sort_unstable();
     ends.dedup();
@@ -4401,6 +4485,28 @@ pub(crate) fn mark_unsupported(answer: &str, claims: &[Claim], unsupported: &[us
     }
     out.push_str(&answer[prev..]);
     out
+}
+
+/// A mark at `end` on a table row goes before the row's closing `|`, where a
+/// mark after it broke the table (2026-12-12, CRM -8).
+fn inside_table_row(answer: &str, end: usize) -> usize {
+    let line_start = answer[..end].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = answer[end..].find('\n').map_or(answer.len(), |i| end + i);
+    let line = &answer[line_start..line_end];
+    if !line.trim_start().starts_with('|') {
+        return end;
+    }
+    let Some(last) = line.trim_end().rfind('|').map(|i| line_start + i) else {
+        return end;
+    };
+    if end <= last {
+        return end;
+    }
+    let mut at = last;
+    while at > line_start && answer.as_bytes()[at - 1] == b' ' {
+        at -= 1;
+    }
+    at
 }
 
 /// The note that accompanies a marked answer.
@@ -11872,11 +11978,7 @@ impl Scout {
         {
             let p = evidence.remove(i);
             evidence.insert(0, p);
-            recency_note = "Passage [1] has been independently judged the most recent dated \
-                     statement about the subject. Treat the other passages as history: \
-                     where they disagree with passage [1] about what is current, follow \
-                     passage [1], and date the answer with what passage [1] establishes."
-                .to_string();
+            recency_note = RECENCY_WRITER_NOTE.to_string();
         }
 
         report.quarantined_sources = quarantined.into_iter().collect();
@@ -12886,6 +12988,7 @@ impl Scout {
         } else {
             format!("{}\n", extra.trim())
         };
+        let format = answer_format_note(answer_parts(mission).len());
         let prompt = format!(
             "Answer the question using only the sources below.\n\n\
              QUESTION: {}\n\n\
@@ -12903,6 +13006,7 @@ impl Scout {
              contact page, entity data or footer — ahead of a department's or a \
              person's (press, communications, a named office); list those after it \
              only if useful.\n\
+             {format}\
              {extra_frag}\
              {conversation}\
              {body}",
@@ -23444,6 +23548,78 @@ mod tests {
         assert!(!answer_admits_a_gap(
             "The next election is estimated for 2029; the sources do not state an exact date [13]."
         ));
+    }
+
+    /// The CRM -8 table: header and delimiter rows are not claims, the gap
+    /// rows (cited or not) are meta, and the value rows are checked.
+    #[test]
+    fn split_claims_skips_table_scaffolding_and_cited_gaps() {
+        let a = "| Requested information | Answer |\n\
+                 |---|---|\n\
+                 | Official website | https://ceesg.gal/ [9] |\n\
+                 | General contact email | **ceesg@ceesg.gal** [1] |\n\
+                 | Number of members | A current membership total was **not found in the sources**. [12][14] |\n\
+                 | Governing-board election method and frequency | **Not found in the sources.** [8][10][11] |\n\
+                 | Number of members | Not found in the supplied sources. [2], [4] |";
+        let claims: Vec<String> = split_claims(a).into_iter().map(|c| c.text).collect();
+        assert_eq!(claims.len(), 2, "{claims:#?}");
+        assert!(claims[0].contains("ceesg.gal/ [9]"));
+        assert!(claims[1].contains("ceesg@ceesg.gal"));
+    }
+
+    #[test]
+    fn a_cited_gap_is_meta_but_a_resolved_negative_is_a_claim() {
+        assert!(is_meta_claim("Not found in the supplied sources. [2], [4]"));
+        assert!(is_meta_claim("Not stated in the provided sources [1–4]."));
+        let negative = "Acme is not found in the member list. [1]";
+        assert!(!is_meta_claim(negative));
+        assert!(!answer_admits_a_gap(negative));
+        assert_eq!(split_claims(negative).len(), 1);
+        // A second clause may assert something: still checked.
+        assert!(!is_meta_claim(
+            "The sources do not name a CEO; the board chair is Ana Pérez [2]."
+        ));
+    }
+
+    #[test]
+    fn citations_in_expands_ranges() {
+        assert_eq!(
+            citations_in("a [1–4] b [6, 8-9] c [2]"),
+            [1, 2, 3, 4, 6, 8, 9]
+        );
+        assert_eq!(citations_in("[3—3]"), [3]);
+        // A runaway range is read as its two ends, not expanded.
+        assert_eq!(citations_in("[1-900]"), [1, 900]);
+        assert_eq!(strip_citations("x [1–4], [5] y"), "x ,  y");
+    }
+
+    #[test]
+    fn mark_unsupported_stays_inside_a_table_row() {
+        let a = "| Item | Answer |\n|---|---|\n| Board | It is elected every four years by the members [3] |\n| Next | x |";
+        let claims = split_claims(a);
+        assert_eq!(claims.len(), 1, "{claims:?}");
+        let marked = mark_unsupported(a, &claims, &[0]);
+        assert!(
+            marked.contains("by the members [3] [unsupported] |\n"),
+            "{marked}"
+        );
+        // Prose is unchanged.
+        let p = "The board is elected every four years [3].";
+        let c = split_claims(p);
+        assert_eq!(mark_unsupported(p, &c, &[0]), format!("{p} [unsupported]"));
+    }
+
+    #[test]
+    fn the_writer_gets_a_numbered_list_and_no_process_commentary() {
+        let many = answer_format_note(3);
+        assert!(many.contains("numbered list, one item per requested part"));
+        assert!(many.contains("no tables"));
+        assert!(many.contains("Begin with the answer itself"));
+        let one = answer_format_note(0);
+        assert!(!one.contains("numbered list"));
+        assert!(one.contains("never describe how the sources were chosen"));
+        assert!(!RECENCY_WRITER_NOTE.contains("date the answer"));
+        assert!(RECENCY_WRITER_NOTE.contains("modification date"));
     }
 
     #[test]
