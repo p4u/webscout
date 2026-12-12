@@ -3683,10 +3683,9 @@ enum TermCheck {
     Failed,
 }
 
-/// The term check as an evidence passage, built in code and never screened:
-/// its text is the request's phrase, OpenAlex's count and titles that passed
-/// the metadata screen. Screened, a zero count was dropped as answering
-/// neither "definition" nor "origin" and C2x ended `empty` (round 3).
+/// The term check as an evidence passage, code-built from the request's phrase,
+/// OpenAlex's count and screened titles, so never screened again: screened, a
+/// zero count was dropped as no definition or origin and C2x ended `empty`.
 fn term_check_passage(url: &str, text: String, parts: usize) -> Passage {
     Passage {
         url: url.to_string(),
