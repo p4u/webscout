@@ -3476,8 +3476,8 @@ fn term_check_settles_part(mut q: Value) -> Value {
     {
         *yes = Value::String(format!(
             "{t} A term check counting zero indexed works with the exact term settles a part \
-             asking what the term means or which paper introduced or defined it: no indexed \
-             work uses it."
+             asking what the term means or which paper or source introduced, coined, \
+             originated or defined it: the answer is that no indexed work uses the term."
         ));
     }
     q
@@ -3668,7 +3668,8 @@ const ACADEMIC_WRITER_NOTE: &str = "These sources are scholarly. Cite papers; gi
 const TERM_CHECK_WRITER_NOTE: &str = "A term check source states how many indexed works and pages \
      contain the exact phrase. Report those counts as digits with its citation. Name the \
      closest established concepts only from cited passages. Never define the term when the \
-     count is zero.";
+     count is zero: then say plainly that no indexed work uses the exact term, so the \
+     literature records no definition or originating paper for it.";
 
 /// What the writer is told when the term check could not run.
 const TERM_CHECK_MISSING_NOTE: &str = "The literature index could not be consulted for the exact \
