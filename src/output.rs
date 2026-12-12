@@ -540,6 +540,7 @@ mod tests {
                 academic: false,
                 paper_list: false,
                 wants_retracted: false,
+                term_question: false,
             },
             outcome: Outcome::Partial,
             records: vec![Record {

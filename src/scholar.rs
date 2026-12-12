@@ -30,8 +30,14 @@ const PREPRINT_SERVERS: &[&str] = &[
     "researchsquare.com",
 ];
 
-/// Lookups and Crossref calls in flight at once.
+/// OpenAlex calls in flight at once.
 const SCHOLAR_CONCURRENCY: usize = 8;
+/// Crossref's public pool answers `x-concurrency-limit: 1`, 5 requests/s:
+/// three of six parallel DOI calls came back 429 (probed 2026-12-12), and
+/// round 1 reported those papers' retraction status as unknown.
+const CROSSREF_GAP: Duration = Duration::from_millis(220);
+/// NCBI's E-utilities allow 3 requests/s without a key.
+const NCBI_GAP: Duration = Duration::from_millis(350);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// What a search costs when the response does not say (measured 2026-12-12).
@@ -698,6 +704,28 @@ pub fn crossref_retracted(body: &Value) -> Option<bool> {
     )
 }
 
+/// The DOI in an NCBI response: the PMC ID converter's `records[].doi`, or a
+/// PubMed summary's `articleids` entry of type `doi`. `None` when absent.
+pub fn ncbi_doi(body: &Value) -> Option<String> {
+    let from_records = body
+        .get("records")
+        .and_then(Value::as_array)
+        .and_then(|r| r.iter().find_map(|x| x.get("doi").and_then(Value::as_str)));
+    let from_summary = || {
+        let result = body.get("result")?;
+        result
+            .get("uids")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|uid| result.get(uid)?.get("articleids")?.as_array())
+            .flatten()
+            .find(|a| a.get("idtype").and_then(Value::as_str) == Some("doi"))
+            .and_then(|a| a.get("value").and_then(Value::as_str))
+    };
+    doi_in(from_records.or_else(from_summary)?)
+}
+
 /// The label a source carries, from its metadata and where it was read.
 /// The domain alone never says "not peer-reviewed".
 pub fn source_label(meta: Option<&PaperMeta>, url: &str) -> String {
@@ -961,14 +989,16 @@ pub fn term_check_text(
 
 // ---------------------------------------------------------------- budget --
 
-/// The run's OpenAlex search budget and 429 breaker. Lookups by id are free
-/// and uncapped, but a 429 stops them too.
+/// The run's OpenAlex search budget and two 429 breakers: searches are billed
+/// and id lookups free, so one never stops the other (round 1, 2026-12-12:
+/// the IP's search budget was spent while `/works/doi:` lookups answered).
 #[derive(Debug, Default)]
 pub struct OpenAlexBudget {
     cap: AtomicUsize,
     used: AtomicUsize,
     micro_usd: AtomicU64,
-    throttled: AtomicBool,
+    search_throttled: AtomicBool,
+    lookup_throttled: AtomicBool,
     reserved: AtomicBool,
 }
 
@@ -983,15 +1013,18 @@ impl OpenAlexBudget {
         self.reserved.store(on, Ordering::Relaxed);
     }
 
-    /// Take one billed search, or refuse: cap spent or breaker open.
+    fn spendable(&self) -> usize {
+        self.cap
+            .load(Ordering::Relaxed)
+            .saturating_sub(usize::from(self.reserved.load(Ordering::Relaxed)))
+    }
+
+    /// Take one billed search, or refuse: cap spent or search breaker open.
     pub fn try_spend(&self) -> bool {
-        if self.throttled() {
+        if self.search_throttled() {
             return false;
         }
-        let cap = self
-            .cap
-            .load(Ordering::Relaxed)
-            .saturating_sub(usize::from(self.reserved.load(Ordering::Relaxed)));
+        let cap = self.spendable();
         let mut used = self.used.load(Ordering::Relaxed);
         while used < cap {
             match self.used.compare_exchange_weak(
@@ -1007,6 +1040,11 @@ impl OpenAlexBudget {
         false
     }
 
+    /// Would `try_spend` grant a search now? Reads only, spends nothing.
+    pub fn can_search(&self) -> bool {
+        !self.search_throttled() && self.used.load(Ordering::Relaxed) < self.spendable()
+    }
+
     pub fn record_cost(&self, usd: Option<f64>) {
         let usd = usd
             .filter(|u| u.is_finite() && *u >= 0.0)
@@ -1015,15 +1053,31 @@ impl OpenAlexBudget {
             .fetch_add((usd * 1e6).round() as u64, Ordering::Relaxed);
     }
 
-    /// A 429: no further OpenAlex call this run, searches or lookups.
-    pub fn trip(&self) {
-        if !self.throttled.swap(true, Ordering::Relaxed) {
-            tracing::warn!("OpenAlex throttled this run; continuing without it");
+    /// A 429 on a search: no further search this run; lookups go on.
+    pub fn trip_search(&self) {
+        if !self.search_throttled.swap(true, Ordering::Relaxed) {
+            tracing::warn!("OpenAlex searches throttled this run; continuing without them");
         }
     }
 
+    /// A 429 on a lookup by id: no further lookup this run.
+    pub fn trip_lookup(&self) {
+        if !self.lookup_throttled.swap(true, Ordering::Relaxed) {
+            tracing::warn!("OpenAlex lookups throttled this run; continuing without them");
+        }
+    }
+
+    pub fn search_throttled(&self) -> bool {
+        self.search_throttled.load(Ordering::Relaxed)
+    }
+
+    pub fn lookup_throttled(&self) -> bool {
+        self.lookup_throttled.load(Ordering::Relaxed)
+    }
+
+    /// Either breaker opened this run.
     pub fn throttled(&self) -> bool {
-        self.throttled.load(Ordering::Relaxed)
+        self.search_throttled() || self.lookup_throttled()
     }
 
     pub fn searches(&self) -> usize {
@@ -1037,6 +1091,31 @@ impl OpenAlexBudget {
 
 // ---------------------------------------------------------------- client --
 
+/// Which service a GET goes to: each has its own breaker or pacing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Api {
+    OpenAlexSearch,
+    OpenAlexLookup,
+    Crossref,
+    Ncbi,
+}
+
+/// One request at a time, spaced at least `gap` apart: for services whose
+/// free tier limits concurrency and rate.
+struct Paced {
+    gap: Duration,
+    last: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl Paced {
+    fn new(gap: Duration) -> Self {
+        Self {
+            gap,
+            last: tokio::sync::Mutex::new(None),
+        }
+    }
+}
+
 /// One run's scholarly clients, budget and metadata cache. Built per run, so
 /// nothing leaks between runs.
 pub struct Scholar {
@@ -1045,12 +1124,16 @@ pub struct Scholar {
     cache: Option<crate::search_cache::SearchCache>,
     pub budget: OpenAlexBudget,
     sem: tokio::sync::Semaphore,
+    crossref_pace: Paced,
+    ncbi_pace: Paced,
     /// Metadata by url, `W…` id, `doi:`, `arxiv:` and `pmid:` keys.
     metas: Mutex<HashMap<String, PaperMeta>>,
     /// Jev's metadata screen, by `screen_key`: true passed.
     screened: Mutex<HashMap<String, bool>>,
     /// Crossref verdict per DOI; `None` when the call failed.
     crossref: Mutex<HashMap<String, Option<bool>>>,
+    /// DOI per PMCID/PMID from NCBI; `None` when it has none or failed.
+    ncbi_dois: Mutex<HashMap<String, Option<String>>>,
     /// Discovery works by the url their hit points at, resolved without a
     /// second lookup.
     discovered: Mutex<HashMap<String, Work>>,
@@ -1076,9 +1159,12 @@ impl Scholar {
             cache,
             budget: OpenAlexBudget::default(),
             sem: tokio::sync::Semaphore::new(SCHOLAR_CONCURRENCY),
+            crossref_pace: Paced::new(CROSSREF_GAP),
+            ncbi_pace: Paced::new(NCBI_GAP),
             metas: Mutex::new(HashMap::new()),
             screened: Mutex::new(HashMap::new()),
             crossref: Mutex::new(HashMap::new()),
+            ncbi_dois: Mutex::new(HashMap::new()),
             discovered: Mutex::new(HashMap::new()),
         }
     }
@@ -1141,41 +1227,71 @@ impl Scholar {
         u.to_string()
     }
 
-    /// GET a JSON body. A 429 from OpenAlex trips the breaker; any failure is
+    /// GET a JSON body. A 429 from OpenAlex trips that call kind's breaker;
+    /// Crossref and NCBI are paced and get one retry on a 429. Any failure is
     /// `None` for this call only.
     async fn get_json(
         &self,
         url: &str,
         timeout: Duration,
-        openalex: bool,
+        api: Api,
     ) -> Option<(Value, Option<f64>)> {
-        if openalex && self.budget.throttled() {
-            return None;
+        match api {
+            Api::OpenAlexSearch if self.budget.search_throttled() => return None,
+            Api::OpenAlexLookup if self.budget.lookup_throttled() => return None,
+            _ => {}
         }
-        let _permit = self.sem.acquire().await.ok()?;
-        let resp = match self.http.get(url).timeout(timeout).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::debug!(error = %e.without_url(), "scholarly request failed");
+        let pace = match api {
+            Api::Crossref => Some(&self.crossref_pace),
+            Api::Ncbi => Some(&self.ncbi_pace),
+            _ => None,
+        };
+        let _permit = match pace {
+            None => Some(self.sem.acquire().await.ok()?),
+            Some(_) => None,
+        };
+        let mut paced = match pace {
+            Some(p) => Some(p.last.lock().await),
+            None => None,
+        };
+        for attempt in 0u32..2 {
+            if let (Some(p), Some(last)) = (pace, paced.as_deref_mut()) {
+                if let Some(t) = *last {
+                    tokio::time::sleep_until(t + p.gap * (1 + attempt * 4)).await;
+                }
+                *last = Some(tokio::time::Instant::now());
+            }
+            let resp = match self.http.get(url).timeout(timeout).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::debug!(error = %e.without_url(), "scholarly request failed");
+                    return None;
+                }
+            };
+            let status = resp.status();
+            let cost = resp
+                .headers()
+                .get("x-ratelimit-cost-usd")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<f64>().ok());
+            if status.as_u16() == 429 {
+                match api {
+                    Api::OpenAlexSearch => self.budget.trip_search(),
+                    Api::OpenAlexLookup => self.budget.trip_lookup(),
+                    _ if attempt == 0 => continue,
+                    _ => {}
+                }
+                tracing::debug!(?api, "scholarly request throttled");
                 return None;
             }
-        };
-        let status = resp.status();
-        let cost = resp
-            .headers()
-            .get("x-ratelimit-cost-usd")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<f64>().ok());
-        if openalex && status.as_u16() == 429 {
-            self.budget.trip();
-            return None;
+            if !status.is_success() {
+                tracing::debug!(status = status.as_u16(), "scholarly request refused");
+                return None;
+            }
+            let body = resp.text().await.ok()?;
+            return serde_json::from_str(&body).ok().map(|v| (v, cost));
         }
-        if !status.is_success() {
-            tracing::debug!(status = status.as_u16(), "scholarly request refused");
-            return None;
-        }
-        let body = resp.text().await.ok()?;
-        serde_json::from_str(&body).ok().map(|v| (v, cost))
+        None
     }
 
     /// One billed works search, cached under lane `openalex` by query, page
@@ -1219,7 +1335,9 @@ impl Scholar {
             params.push(("filter", policy.clone()));
         }
         let url = self.openalex_url("/works", &params);
-        let (body, cost) = self.get_json(&url, SEARCH_TIMEOUT, true).await?;
+        let (body, cost) = self
+            .get_json(&url, SEARCH_TIMEOUT, Api::OpenAlexSearch)
+            .await?;
         let body_cost = body
             .get("meta")
             .and_then(|m| m.get("cost_usd"))
@@ -1235,7 +1353,9 @@ impl Scholar {
     /// A free lookup by `doi:…`, `pmid:…` or `pmcid:…`.
     async fn lookup(&self, id: &str) -> Option<Work> {
         let url = self.openalex_url(&format!("/works/{id}"), &[("select", SELECT.to_string())]);
-        let (body, _) = self.get_json(&url, LOOKUP_TIMEOUT, true).await?;
+        let (body, _) = self
+            .get_json(&url, LOOKUP_TIMEOUT, Api::OpenAlexLookup)
+            .await?;
         serde_json::from_value(body).ok()
     }
 
@@ -1250,13 +1370,45 @@ impl Scholar {
         }
         let url = format!("https://api.crossref.org/works/{doi}");
         let v = self
-            .get_json(&url, LOOKUP_TIMEOUT, false)
+            .get_json(&url, LOOKUP_TIMEOUT, Api::Crossref)
             .await
             .and_then(|(b, _)| crossref_retracted(&b));
         if let Ok(mut m) = self.crossref.lock() {
             m.insert(doi.to_string(), v);
         }
         v
+    }
+
+    /// A PubMed/PMC paper's DOI, from NCBI (free, cached per run): the PMC ID
+    /// converter for a PMCID, PubMed's summary for a PMID (the converter only
+    /// knows PMC articles: PMID 40705905 is "not found in PMC").
+    async fn ncbi_doi(&self, ids: &PaperIds) -> Option<String> {
+        let (key, url) = match (&ids.pmcid, &ids.pmid) {
+            (Some(c), _) => (
+                c.clone(),
+                format!(
+                    "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/?ids={c}&format=json"
+                ),
+            ),
+            (None, Some(p)) => (
+                p.clone(),
+                format!(
+                    "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id={p}&retmode=json"
+                ),
+            ),
+            (None, None) => return None,
+        };
+        if let Some(v) = self.ncbi_dois.lock().ok()?.get(&key) {
+            return v.clone();
+        }
+        let doi = self
+            .get_json(&url, LOOKUP_TIMEOUT, Api::Ncbi)
+            .await
+            .and_then(|(b, _)| ncbi_doi(&b));
+        if let Ok(mut m) = self.ncbi_dois.lock() {
+            m.insert(key, doi.clone());
+        }
+        doi
     }
 
     async fn arxiv(&self, id: &str) -> Option<PaperMeta> {
@@ -1376,12 +1528,17 @@ impl Scholar {
             }
         }
         let Some((meta, oa_retracted)) = found else {
-            // OpenAlex had no answer (no such work, a timeout, the breaker):
-            // Crossref still settles a DOI's retraction, and both are asked.
-            let doi = ids.doi.clone()?;
+            // OpenAlex had no answer (no such work, a timeout, a breaker):
+            // Crossref still settles the retraction of a DOI, the url's or the
+            // one NCBI gives a PubMed/PMC url (round 1: 12 PubMed/PMC sources unknown).
+            let doi = match ids.doi.clone() {
+                Some(d) => d,
+                None => self.ncbi_doi(&ids).await?,
+            };
             let crossref = self.crossref_retracted(&doi).await?;
             let meta = PaperMeta {
                 doi: Some(doi),
+                pmid: ids.pmid.clone(),
                 retraction: retraction_status(true, None, Some(crossref)),
                 ..Default::default()
             };
@@ -1957,7 +2114,64 @@ mod tests {
     }
 
     #[test]
-    fn the_budget_caps_searches_and_the_breaker_stops_everything() {
+    fn ncbi_responses_give_the_doi_crossref_is_asked_with() {
+        // Recorded 2026-12-12: the PMC ID converter for a PMC article.
+        let idconv: Value = serde_json::from_str(
+            r#"{"status":"ok","response-date":"2026-12-12 15:36:48","request":{"warnings":["query param `email` is missing.","query param `tool` is missing."],"format":"json","ids":["PMC7768630"],"echo":"ids=PMC7768630&format=json","versions":"no","showaiid":"no","idtype":"pmcid"},"records":[{"doi":"10.21542/gcsp.2020.22","pmcid":"PMC7768630","pmid":33426039,"requested-id":"PMC7768630"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(ncbi_doi(&idconv).as_deref(), Some("10.21542/gcsp.2020.22"));
+        // A PMID outside PMC: the converter has no DOI for it.
+        let not_in_pmc: Value = serde_json::from_str(
+            r#"{"status":"ok","records":[{"pmid":40705905,"requested-id":"40705905","status":"error","errmsg":"Identifier not found in PMC"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(ncbi_doi(&not_in_pmc), None);
+        // PubMed's summary for the same PMID carries it (recorded, trimmed).
+        let esummary: Value = serde_json::from_str(
+            r#"{"header":{"type":"esummary","version":"0.3"},"result":{"uids":["40705905"],"40705905":{"uid":"40705905","pubtype":["Journal Article","Retraction Notice"],"articleids":[{"idtype":"pubmed","idtypen":1,"value":"40705905"},{"idtype":"doi","idtypen":3,"value":"10.1126/science.adu5488"}],"elocationid":"doi: 10.1126/science.adu5488"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ncbi_doi(&esummary).as_deref(),
+            Some("10.1126/science.adu5488")
+        );
+        assert_eq!(ncbi_doi(&serde_json::json!({"error": "bad"})), None);
+        assert_eq!(
+            ncbi_doi(&serde_json::json!({"records": [{"doi": "not a doi"}]})),
+            None
+        );
+        // Crossref for the Wolfe-Simon paper (recorded, `updated-by` only):
+        // retracted in 2025, which settles the status OpenAlex could not.
+        let crossref: Value = serde_json::from_str(
+            r#"{"status":"ok","message-type":"work","message":{"DOI":"10.1126/science.1197258","updated-by":[{"DOI":"10.1126/science.adu5488","type":"retraction","label":"Retraction","source":"retraction-watch","record-id":"66335"},{"DOI":"10.1126/science.1208877","type":"expression_of_concern","label":"Expression of concern","source":"retraction-watch","record-id":"66337"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            retraction_status(true, None, crossref_retracted(&crossref)),
+            Some(Retraction::Retracted)
+        );
+    }
+
+    #[test]
+    fn a_throttled_search_leaves_lookups_alone() {
+        let b = OpenAlexBudget::default();
+        b.set_cap(4);
+        assert!(b.can_search());
+        b.trip_search();
+        assert!(b.search_throttled() && !b.lookup_throttled());
+        assert!(!b.try_spend() && !b.can_search());
+        assert!(b.throttled(), "reported either way");
+        let l = OpenAlexBudget::default();
+        l.set_cap(4);
+        l.trip_lookup();
+        assert!(l.lookup_throttled() && !l.search_throttled());
+        assert!(l.can_search() && l.try_spend());
+        assert!(l.throttled());
+    }
+
+    #[test]
+    fn the_budget_caps_searches_and_the_breaker_stops_them() {
         let b = OpenAlexBudget::default();
         b.set_cap(2);
         assert!(b.try_spend() && b.try_spend());
@@ -1973,9 +2187,10 @@ mod tests {
         assert!(r.try_spend() && !r.try_spend());
         r.reserve_one(false);
         assert!(r.try_spend() && !r.try_spend());
+        assert!(!r.can_search());
         let c = OpenAlexBudget::default();
         c.set_cap(4);
-        c.trip();
+        c.trip_search();
         assert!(c.throttled() && !c.try_spend());
         assert_eq!(c.searches(), 0);
     }

@@ -202,6 +202,11 @@ pub struct Mission {
     /// retracted paper is excluded from a paper list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wants_retracted: bool,
+
+    /// Asks whether a term or concept is known in the literature (Jev, parse
+    /// audit): only then does an academic answer run the term check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub term_question: bool,
 }
 
 impl Mission {

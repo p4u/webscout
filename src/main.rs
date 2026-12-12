@@ -335,6 +335,11 @@ struct Cli {
     #[arg(long, value_name = "MODE")]
     parallel_mode: Option<String>,
 
+    /// OpenAlex API key: academic mode's searches draw on its own daily
+    /// budget instead of the IP's shared one. Falls back to $OPENALEX_API_KEY.
+    #[arg(long, value_name = "KEY")]
+    openalex_key: Option<String>,
+
     /// Send OpenRouter calls only to zero-data-retention endpoints.
     /// Falls back to $WEBSCOUT_LLM_ZDR; on by default.
     #[arg(long, env = "WEBSCOUT_LLM_ZDR", value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
@@ -582,7 +587,7 @@ async fn run(cli: Cli) -> Result<i32> {
         parallel_key: cli.parallel_key.as_deref(),
         parallel_mode: cli.parallel_mode.as_deref(),
         llm_zdr: Some(cli.llm_zdr),
-        openalex_key: None,
+        openalex_key: cli.openalex_key.as_deref(),
     })?;
 
     // Searching and fetching are separate: a Parallel key picks the search lane and

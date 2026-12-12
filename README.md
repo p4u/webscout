@@ -1327,11 +1327,17 @@ Title, authors and venue are injection-screened before any prompt or Jev questio
 them. A source is labelled a preprint only when OpenAlex has no published version; a
 published paper read on arXiv is a "preprint copy of a paper published in …".
 Retraction status is three-valued: retracted when OpenAlex or Crossref's
-`updated-by` says so, clear when one answered, unknown when neither did. A retracted
-source stays in the evidence, labelled, and a claim citing only retracted sources is
-marked `[unsupported]`; an answer citing a paper of unknown status is at most
+`updated-by` says so, clear when one answered, unknown when neither did. When OpenAlex
+cannot answer, Crossref is still asked, for a PubMed/PMC url with the DOI NCBI gives
+(Crossref's public pool allows one request at a time, so its calls are serialised). A
+retracted source stays in the evidence, labelled, and a claim citing only retracted
+sources is marked `[unsupported]`; an answer citing a paper of unknown status is at most
 `partial`. Lookups by id are free; OpenAlex searches are billed ($0.001 each) and
-capped per run (4 per answer, 20 per list); a 429 stops OpenAlex for the run.
+capped per run (4 per answer, 20 per list), with or without `OPENALEX_API_KEY` /
+`--openalex-key`. A 429 on a search stops searches for the run and a 429 on a lookup
+stops lookups; neither stops the other. The term check runs only when Jev reads the
+request as asking whether a term or concept is known (`term_question`, >= 0.7), not
+when it merely quotes a paper's title.
 
 **Paper lists.** When Jev says each requested item is a publication, the fields become
 `title, authors, year, venue, link, citations, preprint` plus anything else asked, and

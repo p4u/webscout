@@ -2139,6 +2139,84 @@ struct RoundSnapshot {
     untried: usize,
 }
 
+/// A paper list's rows no work has resolved, and what can still resolve
+/// them, for steer. Round 1 (2026-12-12): with OpenAlex throttled, L2 ran 34
+/// rounds to 325 rows, 0 complete, steer reading `missing_fields` throughout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct PaperResolution {
+    /// Rows no work has resolved: never complete while so.
+    awaiting: usize,
+    /// Of those, rows this run can still resolve.
+    resolvable: usize,
+    /// A new row without a paper id in its link can still be matched by title.
+    title_route_open: bool,
+}
+
+/// Mirrors `resolve_paper_records`: an untried row resolves by the id in its
+/// link while lookups answer (arXiv also has its own API), else by title
+/// while the title share lasts and OpenAlex searches answer.
+fn paper_resolution(
+    store: &BTreeMap<String, Record>,
+    tried: &HashSet<String>,
+    title_searches_left: usize,
+    can_search: bool,
+    can_lookup: bool,
+) -> PaperResolution {
+    let title_route_open = can_search && title_searches_left > 0;
+    let mut by_title = 0usize;
+    let mut resolvable = 0usize;
+    let mut awaiting = 0usize;
+    for (key, r) in store.iter().filter(|(_, r)| r.paper.is_none()) {
+        awaiting += 1;
+        if tried.contains(key) {
+            continue;
+        }
+        let ids = crate::scholar::ids_from_url(&paper_link(r.get("link")));
+        if ids.any() {
+            resolvable += usize::from(can_lookup || ids.arxiv.is_some());
+        } else {
+            by_title += 1;
+        }
+    }
+    if title_route_open {
+        resolvable += by_title.min(title_searches_left);
+    }
+    PaperResolution {
+        awaiting,
+        resolvable,
+        title_route_open,
+    }
+}
+
+/// Told to steer beside `paper_resolution`.
+const PAPER_RESOLUTION_NOTE: &str = "This is a paper list: a row's bibliographic fields are \
+     filled only by resolving it to an OpenAlex work, never by searching the web, and an \
+     unresolved row is never complete. `paper_resolution.awaiting` rows are unresolved and only \
+     `paper_resolution.resolvable` of them can still be resolved. While `title_route_open` is \
+     false, newly found rows without a paper id in their link cannot be resolved either, so \
+     more searching adds rows that cannot become complete.";
+
+/// The report note for a paper list's unresolved rows: why they stayed so.
+fn unresolved_rows_note(
+    unresolved: usize,
+    unsearched: usize,
+    search_throttled: bool,
+) -> Option<String> {
+    if unresolved > 0 && search_throttled {
+        return Some(format!(
+            "{unresolved} row(s) are listed as unresolved and cannot be complete: OpenAlex \
+             searches were throttled (HTTP 429), so rows without a paper id in their link \
+             could not be matched by title."
+        ));
+    }
+    (unsearched > 0).then(|| {
+        format!(
+            "{unsearched} row(s) were not looked up in OpenAlex by title: the run's share of \
+             title searches was spent. They are listed as unresolved."
+        )
+    })
+}
+
 /// Non-empty values across every record, the subject field aside.
 fn filled_values(store: &BTreeMap<String, Record>, mission: &Mission) -> usize {
     let entity = mission.entity_field.as_str();
@@ -5217,6 +5295,7 @@ fn carried_from_first_parse(mut new: Mission, prev: &Mission) -> Mission {
     new.entity_type = prev.entity_type.clone();
     new.time_sensitive = prev.time_sensitive;
     new.academic = prev.academic;
+    new.term_question = prev.term_question;
     new
 }
 
@@ -5291,6 +5370,29 @@ fn academic_question() -> Value {
          contacts, or general facts not about the literature.",
     )
 }
+
+/// The parse-audit noul that scopes the term check to concept questions.
+/// Round 1 (2026-12-12): F1 and F2 only quote a paper's title, yet ran the
+/// check and were capped `partial` when it could not run.
+fn term_question() -> Value {
+    noul(
+        "Is `request` asking whether a term, concept or named technique exists or is known in \
+         the literature (rather than asking for a fact from a named paper)?",
+        "It asks whether a term, concept or technique exists, is known or established, or \
+         what it is and where it comes from.",
+        "It asks for something else: a fact, number or result from a named paper, a list of \
+         papers, or a question that only quotes a title.",
+    )
+}
+
+/// The term check runs only on an academic run whose request Jev reads as a
+/// concept or term question; a failed or insane answer leaves it off.
+fn term_check_decision(academic: bool, noul: Option<f64>) -> bool {
+    academic && noul.is_some_and(|p| p >= TERM_QUESTION_FLOOR)
+}
+
+/// At or above this, Jev's `term_question` noul enables the term check.
+const TERM_QUESTION_FLOOR: f64 = 0.7;
 
 /// `on`/`off` decide; under `auto` the noul does, and a failed or insane
 /// answer is `false`: the open web is the safe side.
@@ -5851,10 +5953,17 @@ impl Scout {
         report.stats.openalex_searches = self.scholar.budget.searches();
         report.stats.openalex_usd = self.scholar.budget.usd();
         report.stats.openalex_throttled = self.scholar.budget.throttled();
-        if report.stats.openalex_throttled {
+        if self.scholar.budget.search_throttled() {
             report.notes.push(
-                "OpenAlex throttled this run (HTTP 429); it continued without the literature \
-                 index from then on."
+                "OpenAlex searches were throttled this run (HTTP 429); it continued without \
+                 them, while free lookups by paper id went on."
+                    .into(),
+            );
+        }
+        if self.scholar.budget.lookup_throttled() {
+            report.notes.push(
+                "OpenAlex lookups by paper id were throttled this run (HTTP 429); retraction \
+                 status fell back to Crossref from then on."
                     .into(),
             );
         }
@@ -6422,16 +6531,20 @@ impl Scout {
             // Decided at harvest start (`judge_listability`).
             paper_list: false,
             wants_retracted: false,
+            term_question: false,
         };
 
         // Jev audits the parse rather than trusting it, and decides academic
         // mode under `auto` in the same request.
         let academic_mode = self.t().academic;
-        let academic_q: Vec<(String, Value)> = if academic_mode == AcademicMode::Auto {
+        let mut academic_q: Vec<(String, Value)> = if academic_mode == AcademicMode::Auto {
             vec![("academic".into(), academic_question())]
         } else {
             Vec::new()
         };
+        if academic_mode != AcademicMode::Off {
+            academic_q.push(("term_question".into(), term_question()));
+        }
         let answers = self
             .timed(
                 "1b audit parse (Jev)",
@@ -6484,8 +6597,13 @@ impl Scout {
             .as_ref()
             .ok()
             .and_then(|a| a.is_sane("academic").then(|| a.noul("academic")));
-        // Set before any reparse, which copies it.
+        // Set before any reparse, which copies them.
         mission.academic = academic_decision(academic_mode, academic_p);
+        let term_p = answers
+            .as_ref()
+            .ok()
+            .and_then(|a| a.is_sane("term_question").then(|| a.noul("term_question")));
+        mission.term_question = term_check_decision(mission.academic, term_p);
         if let Ok(a) = answers {
             let faithful = a.noul("faithful");
             let constraints_complete = a.noul_or("constraints_complete", 1.0);
@@ -6495,6 +6613,7 @@ impl Scout {
                 constraints_complete,
                 anchors_complete,
                 academic = ?academic_p,
+                term_question = ?term_p,
                 "mission parse audited"
             );
             let conditions_missing = mission.is_harvest() && constraints_complete < 0.5;
@@ -6849,6 +6968,7 @@ impl Scout {
             academic: false,
             paper_list: false,
             wants_retracted: false,
+            term_question: false,
         };
         let new_mission = carried_from_first_parse(new_mission, prev);
         let a = self
@@ -7818,15 +7938,43 @@ impl Scout {
                 untried: count_untried(mission, &store, &enrich_attempts, enrich_templates),
             });
             lane_failures_seen = lane_failures_now;
+            let paper_res = mission.paper_list.then(|| {
+                paper_resolution(
+                    &store,
+                    &paper_tried,
+                    title_searches_left,
+                    self.scholar.budget.can_search(),
+                    !self.scholar.budget.lookup_throttled(),
+                )
+            });
             if self.auto {
-                let summary = self.summarize_records(mission, &store);
+                let mut summary = self.summarize_records(mission, &store);
+                // The planner, too, must not aim queries at fields only
+                // resolution fills (round 1: L2/L5 "targeted searches to fill
+                // venue, year and links" every few rounds).
+                if let Some(p) = paper_res {
+                    summary.push_str(&format!(
+                        "\nPaper list: authors, year, venue, link and citations come only from \
+                         OpenAlex resolution, never from searching; {} row(s) unresolved, {} \
+                         still resolvable. Do not write queries to fill those fields.",
+                        p.awaiting, p.resolvable
+                    ));
+                }
                 // Package B2.5: Jev decides satisfied/exhausted/bottleneck.
                 // The LLM is only consulted for writing queries when the
                 // bottleneck names a source-side gap.
                 let steer = self
                     .timed(
                         "9b steer (Jev)",
-                        self.steer(mission, round, &store, gained, barren_rounds, &history),
+                        self.steer(
+                            mission,
+                            round,
+                            &store,
+                            gained,
+                            barren_rounds,
+                            &history,
+                            paper_res,
+                        ),
                     )
                     .await;
                 if let Some(s) = steer {
@@ -8142,11 +8290,13 @@ impl Scout {
                 .iter()
                 .filter(|(k, r)| r.paper.is_none() && !paper_tried.contains(*k))
                 .count();
-            if unsearched > 0 {
-                report.notes.push(format!(
-                    "{unsearched} row(s) were not looked up in OpenAlex by title: the run's \
-                     share of title searches was spent. They are listed as unresolved."
-                ));
+            let unresolved = store.values().filter(|r| r.paper.is_none()).count();
+            if let Some(note) = unresolved_rows_note(
+                unresolved,
+                unsearched,
+                self.scholar.budget.search_throttled(),
+            ) {
+                report.notes.push(note);
             }
             if report.stats.retracted_excluded > 0 {
                 report.notes.push(format!(
@@ -9715,8 +9865,7 @@ impl Scout {
         let mut openalex_sent: Vec<String> = Vec::new();
         // Term check: the request's quoted phrase, and the pages read that
         // contain it (url → contains).
-        let phrase = mission
-            .academic
+        let phrase = (mission.academic && mission.term_question)
             .then(|| crate::scholar::quoted_phrase(&mission.query))
             .flatten();
         let mut phrase_pages: HashMap<String, bool> = HashMap::new();
@@ -13103,6 +13252,7 @@ impl Scout {
         gained: usize,
         barren_rounds: usize,
         history: &[RoundSnapshot],
+        paper: Option<PaperResolution>,
     ) -> Option<Steer> {
         // Compact state: totals, small histograms, up to 8 sample rows.
         let found_entities = store.len();
@@ -13146,7 +13296,7 @@ impl Scout {
         }
 
         let target = mission.target_count.map(|t| t as i64).unwrap_or(-1);
-        let state = json!({
+        let mut state = json!({
             "request": mission.query,
             "topic": mission.topic,
             "target": target,
@@ -13163,6 +13313,10 @@ impl Scout {
             "top_domains": top_domains,
             "sample": sample,
         });
+        if let Some(p) = paper {
+            state["paper_resolution"] = json!(p);
+            state["paper_resolution_note"] = json!(PAPER_RESOLUTION_NOTE);
+        }
 
         let qs = vec![
             (
@@ -22260,15 +22414,34 @@ mod tests {
     }
 
     #[test]
+    fn the_term_check_runs_only_on_academic_concept_questions() {
+        assert!(term_check_decision(true, Some(0.7)));
+        assert!(term_check_decision(true, Some(0.95)));
+        // F1/F2 shape: a quoted paper title is not a term question.
+        assert!(!term_check_decision(true, Some(0.69)));
+        assert!(
+            !term_check_decision(true, None),
+            "a failed ask leaves it off"
+        );
+        assert!(
+            !term_check_decision(false, Some(1.0)),
+            "never off academic mode"
+        );
+        let q = term_question().to_string();
+        assert!(q.contains("named paper"), "{q}");
+    }
+
+    #[test]
     fn a_reparse_keeps_the_first_parses_academic_flag() {
         let prev = Mission {
             academic: true,
+            term_question: true,
             time_sensitive: true,
             entity_type: "papers".into(),
             ..Default::default()
         };
         let new = carried_from_first_parse(Mission::default(), &prev);
-        assert!(new.academic && new.time_sensitive);
+        assert!(new.academic && new.time_sensitive && new.term_question);
         assert_eq!(new.entity_type, "papers");
         let off = carried_from_first_parse(Mission::default(), &Mission::default());
         assert!(!off.academic);
@@ -22670,6 +22843,59 @@ mod tests {
             count_untried(&m, &store, &HashMap::new(), &HashMap::new()),
             1
         );
+    }
+
+    #[test]
+    fn steer_learns_which_unresolved_paper_rows_can_still_resolve() {
+        let row = |link: &str, resolved: bool| {
+            let mut r = Record::default();
+            r.fields.insert("link".into(), link.into());
+            if resolved {
+                r.paper = Some(PaperMeta::default());
+            }
+            r
+        };
+        let mut store: BTreeMap<String, Record> = BTreeMap::new();
+        store.insert("done".into(), row("", true));
+        store.insert("doi".into(), row("10.1109/sp.2013.47", false));
+        store.insert(
+            "arxiv".into(),
+            row("https://arxiv.org/abs/1706.03762", false),
+        );
+        store.insert("t1".into(), row("https://blog.example/post", false));
+        store.insert("t2".into(), row("", false));
+        store.insert("t3".into(), row("", false));
+        let none: HashSet<String> = HashSet::new();
+        let open = paper_resolution(&store, &none, 2, true, true);
+        assert_eq!(
+            (open.awaiting, open.resolvable),
+            (5, 4),
+            "two ids, two of three titles"
+        );
+        assert!(open.title_route_open);
+        // Round 1's state: searches throttled, lookups too; arXiv's own API remains.
+        let shut = paper_resolution(&store, &none, 2, false, false);
+        assert_eq!((shut.awaiting, shut.resolvable), (5, 1));
+        assert!(!shut.title_route_open);
+        // A row already tried never counts again; the title share can be spent.
+        let tried: HashSet<String> = ["doi", "arxiv"].iter().map(|s| s.to_string()).collect();
+        let spent = paper_resolution(&store, &tried, 0, true, true);
+        assert_eq!((spent.awaiting, spent.resolvable), (5, 0));
+        assert!(!spent.title_route_open);
+        assert!(PAPER_RESOLUTION_NOTE.contains("never by searching"));
+
+        let throttled = unresolved_rows_note(325, 300, true).unwrap();
+        assert!(
+            throttled.starts_with("325 row(s)") && throttled.contains("429"),
+            "{throttled}"
+        );
+        let spent = unresolved_rows_note(325, 300, false).unwrap();
+        assert!(
+            spent.starts_with("300 row(s)") && spent.contains("share"),
+            "{spent}"
+        );
+        assert_eq!(unresolved_rows_note(3, 0, false), None);
+        assert_eq!(unresolved_rows_note(0, 0, true), None);
     }
 
     #[test]
