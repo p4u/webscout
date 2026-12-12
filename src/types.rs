@@ -1212,6 +1212,11 @@ pub struct Stats {
     /// timeout, and PDFs too slow or large to send to the browser.
     #[serde(default)]
     pub pages_timed_out: usize,
+
+    /// The requested details were not found and one round looked up what the
+    /// subject is instead (`partial`, every answer field `not_found`).
+    #[serde(default)]
+    pub identity_fallback: bool,
 }
 
 impl Stats {

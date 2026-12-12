@@ -3667,6 +3667,89 @@ fn pin_fields(
     out
 }
 
+/// Told to the writer of an identity-only answer (see `identity_question`).
+const IDENTITY_WRITER_NOTE: &str = "None of the requested details were found; say so in one \
+     line, then state only what the sources say the subject is.";
+
+/// Whether a run that found nothing gets the identity round: a named
+/// subject, a profile (two or more fields), nothing pinned, nothing carried,
+/// and not academic (its concept questions have their own source policy).
+fn identity_fallback_applies(m: &Mission, pinned_urls: bool, carried: bool) -> bool {
+    !m.anchors.iter().all(|a| a.trim().is_empty())
+        && m.fields.len() >= 2
+        && !pinned_urls
+        && !carried
+        && !m.academic
+}
+
+/// "What is {anchor} ({scope})? What kind of {entity type} is it and what
+/// does it do?", built in code. The anchor is the first that is not a word
+/// of the scope (a place named in both reads as the subject otherwise).
+fn identity_question(m: &Mission) -> Option<String> {
+    let scope = m.scope.trim();
+    let scope_words: HashSet<String> = scope
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let anchor = m
+        .anchors
+        .iter()
+        .map(|a| a.trim())
+        .find(|a| !a.is_empty() && !scope_words.contains(&a.to_lowercase()))?;
+    let scope = if scope.is_empty() {
+        String::new()
+    } else {
+        format!(" ({scope})")
+    };
+    let kind = if m.entity_type.trim().is_empty() {
+        "thing"
+    } else {
+        m.entity_type.trim()
+    };
+    Some(format!(
+        "What is {anchor}{scope}? What kind of {kind} is it and what does it do?"
+    ))
+}
+
+/// The one-off mission the identity round searches, screens and assesses.
+fn identity_mission_for(m: &Mission, question: &str) -> Mission {
+    Mission {
+        query: question.to_string(),
+        kind: MissionKind::Answer,
+        topic: question.to_string(),
+        fields: Vec::new(),
+        simple: false,
+        entity_field: String::new(),
+        anchors: m.anchors.clone(),
+        scope: m.scope.clone(),
+        entity_type: m.entity_type.clone(),
+        ..Default::default()
+    }
+}
+
+/// Every requested field of an identity-only answer: none was found.
+fn identity_fields(asked: &Mission) -> Vec<AnswerField> {
+    let parts = answer_parts(asked);
+    let fields = if parts.is_empty() {
+        asked.fields.iter().take(1).cloned().collect()
+    } else {
+        parts
+    };
+    fields
+        .into_iter()
+        .map(|field| AnswerField {
+            field,
+            value: None,
+            status: FieldStatus::NotFound,
+            estimated: false,
+            source_url: None,
+            sources: Vec::new(),
+            support: None,
+        })
+        .collect()
+}
+
 /// The `unverified` fields' names, as words.
 fn unverified_fields(fields: &[AnswerField]) -> Vec<String> {
     fields
@@ -12253,6 +12336,53 @@ impl Scout {
             }
         }
 
+        // Nothing on a named subject's details: one round asks what it is.
+        // Triaged against the whole profile question, unknown organisations
+        // read 0 pages in 3 rounds (CRM -c).
+        let asked = mission;
+        let identity_mission = (evidence.is_empty()
+            && identity_fallback_applies(mission, !self.seed_urls.is_empty(), skip_search))
+        .then(|| identity_question(mission))
+        .flatten()
+        .map(|q| identity_mission_for(mission, &q));
+        let mut identity = false;
+        if let Some(idm) = &identity_mission {
+            self.emit_progress(
+                "search",
+                Some(report.stats.rounds),
+                "looking up what the subject is".to_string(),
+                report.stats.pages_fetched,
+                0,
+            );
+            let queries = vec![idm.query.clone()];
+            let (gathered, _, withheld) = self
+                .gather_passages(idm, &queries, &mut seen_urls, None)
+                .await;
+            report.stats.queries_issued += 1;
+            report.stats.quarantined += withheld;
+            for g in gathered {
+                report.stats.pages_fetched += 1;
+                report.stats.chunks_examined += g.chunks_examined;
+                report.stats.quarantined += g.quarantined_chunks;
+                if g.quarantined_chunks > 0 {
+                    report.quarantined_sources.push(g.url.clone());
+                }
+                absorb(&mut evidence, &mut carried, g.passages);
+            }
+            if !evidence.is_empty() {
+                evidence = self.select_for_answer(idm, &evidence);
+                identity = true;
+                report.stats.identity_fallback = true;
+                report
+                    .notes
+                    .push("Identity only: none of the requested profile fields were found.".into());
+            }
+        }
+        let mission: &Mission = match &identity_mission {
+            Some(idm) if identity => idm,
+            _ => mission,
+        };
+
         if evidence.is_empty() {
             report.outcome = Outcome::Empty;
             report.notes.push(
@@ -12365,6 +12495,15 @@ impl Scout {
                 writer_note.push(' ');
             }
             writer_note.push_str(EQUIVALENT_WRITER_NOTE);
+        }
+        if identity {
+            if !writer_note.is_empty() {
+                writer_note.push(' ');
+            }
+            writer_note.push_str(&format!(
+                "The request was: {}. {IDENTITY_WRITER_NOTE}",
+                serde_json::to_string(&asked.query).unwrap_or_default()
+            ));
         }
         if mission.academic {
             for note in [
@@ -12769,8 +12908,13 @@ impl Scout {
             .iter()
             .filter_map(|&i| claims.get(i).cloned())
             .collect();
-        let fields = self
-            .structure_answer(
+        let fields = if identity {
+            if report.outcome == Outcome::Complete {
+                report.outcome = Outcome::Partial;
+            }
+            identity_fields(asked)
+        } else {
+            self.structure_answer(
                 mission,
                 &answer,
                 &evidence,
@@ -12778,7 +12922,8 @@ impl Scout {
                 &marked,
                 &mut report.notes,
             )
-            .await;
+            .await
+        };
         let unverified = unverified_fields(&fields);
         if report.outcome == Outcome::Complete && !unverified.is_empty() {
             report.outcome = Outcome::Partial;
@@ -22856,6 +23001,59 @@ mod tests {
              official_website, general_contact_email"
         ));
         assert_eq!(pinned_fields_note(None), "");
+    }
+
+    #[test]
+    fn the_identity_question_names_the_subject_and_its_kind() {
+        let mut m = mission_with(
+            "Voliaks d'Oliana profile",
+            &[],
+            &["official_website", "email"],
+        );
+        m.anchors = vec!["Oliana".into(), "Voliaks d'Oliana".into()];
+        m.scope = "Oliana, Catalonia".into();
+        m.entity_type = "association".into();
+        assert_eq!(
+            identity_question(&m).as_deref(),
+            Some(
+                "What is Voliaks d'Oliana (Oliana, Catalonia)? What kind of association is it and what does it do?"
+            )
+        );
+        m.scope.clear();
+        m.entity_type.clear();
+        assert_eq!(
+            identity_question(&m).as_deref(),
+            Some("What is Oliana? What kind of thing is it and what does it do?")
+        );
+        let idm = identity_mission_for(&m, "What is Oliana?");
+        assert!(idm.fields.is_empty() && !idm.simple && idm.kind == MissionKind::Answer);
+        let f = identity_fields(&m);
+        assert_eq!(f.len(), 2);
+        assert!(
+            f.iter()
+                .all(|f| f.status == FieldStatus::NotFound && f.value.is_none())
+        );
+    }
+
+    #[test]
+    fn the_identity_round_is_skipped_where_it_does_not_apply() {
+        let mut m = mission_with("Voliaks profile", &[], &["official_website", "email"]);
+        m.anchors = vec!["Voliaks".into()];
+        assert!(identity_fallback_applies(&m, false, false));
+        assert!(!identity_fallback_applies(&m, true, false), "pinned urls");
+        assert!(
+            !identity_fallback_applies(&m, false, true),
+            "carried evidence"
+        );
+        let mut academic = m.clone();
+        academic.academic = true;
+        assert!(!identity_fallback_applies(&academic, false, false));
+        let mut one = m.clone();
+        one.fields.truncate(1);
+        assert!(!identity_fallback_applies(&one, false, false));
+        let mut none = m.clone();
+        none.anchors.clear();
+        assert!(!identity_fallback_applies(&none, false, false));
     }
 
     /// A profile's first field is a judged part unless it names the subject.
