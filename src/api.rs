@@ -36,7 +36,7 @@ use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::browser::{Backend, Fetcher, Obscura, SearchLane, Serper};
+use crate::browser::{Backend, Fetcher, Obscura, Parallel, SearchLane};
 use crate::config::{Credentials, SearchEngines, Tunables, default_fetch_concurrency};
 use crate::llm::{Llm, LlmUsage, ThinkingControl};
 use crate::output::{self, Format};
@@ -447,7 +447,7 @@ fn string_opt(name: &'static str, label: &'static str, help: &'static str) -> Op
 pub const FORMATS: [&str; 4] = ["markdown", "json", "csv", "jsonl"];
 
 const PRESETS: [&str; 3] = ["quick", "standard", "thorough"];
-const ENGINES: [&str; 3] = ["auto", "ddg", "serper"];
+const ENGINES: [&str; 3] = ["auto", "ddg", "parallel"];
 const THINKING: [&str; 5] = ["auto", "openrouter", "vllm", "effort", "off"];
 
 /// The whole settable surface, generated from the defaults the code actually uses.
@@ -1014,16 +1014,16 @@ impl RunOptions {
 pub fn select_lanes(
     engines: SearchEngines,
     obscura: Option<&Obscura>,
-    serper: Option<&Serper>,
+    parallel: Option<&Parallel>,
     deadline: Duration,
 ) -> Result<Vec<SearchLane>> {
     let mut lanes: Vec<SearchLane> = Vec::new();
     match engines {
-        // Serper alone when keyed: DuckDuckGo serves bot checks to our IPs, and a
+        // Parallel alone when keyed: DuckDuckGo serves bot checks to our IPs, and a
         // batch waits for its slowest lane, so the DDG lane cost every search its
         // full deadline for no hits (20 of a 24 s answer run, 2026-12-11).
-        SearchEngines::Auto => match (serper, obscura) {
-            (Some(s), _) => lanes.push(SearchLane::serper(s.clone(), deadline)),
+        SearchEngines::Auto => match (parallel, obscura) {
+            (Some(s), _) => lanes.push(SearchLane::parallel(s.clone(), deadline)),
             (None, Some(o)) => lanes.push(SearchLane::ddg(o.clone(), deadline)),
             (None, None) => {}
         },
@@ -1033,15 +1033,15 @@ pub fn select_lanes(
                 anyhow::bail!("search engine \"ddg\" needs obscura; it is not available here")
             }
         },
-        SearchEngines::Serper => match serper {
-            Some(s) => lanes.push(SearchLane::serper(s.clone(), deadline)),
+        SearchEngines::Parallel => match parallel {
+            Some(s) => lanes.push(SearchLane::parallel(s.clone(), deadline)),
             None => anyhow::bail!(
-                "search engine \"serper\" needs a Serper key (SERPER_API_KEY); none is configured here"
+                "search engine \"parallel\" needs a Parallel key (PARALLEL_API_KEY); none is configured here"
             ),
         },
     }
     if lanes.is_empty() {
-        anyhow::bail!("no search engine is available; install obscura or set SERPER_API_KEY");
+        anyhow::bail!("no search engine is available; install obscura or set PARALLEL_API_KEY");
     }
     Ok(lanes)
 }
@@ -1310,8 +1310,11 @@ impl AppState {
             o
         });
 
-        let serper = match &self.creds.serper_key {
-            Some(key) => Some(Serper::new(key.clone())?),
+        let parallel = match &self.creds.parallel_key {
+            Some(key) => Some(Parallel::new(
+                key.clone(),
+                self.creds.parallel_mode.clone(),
+            )?),
             None => None,
         };
         let engines = match opts.engines {
@@ -1321,7 +1324,7 @@ impl AppState {
         let lanes = select_lanes(
             engines,
             obscura.as_ref(),
-            serper.as_ref(),
+            parallel.as_ref(),
             tune.search_lane_timeout,
         )?;
         let backend = Backend::Obscura(
@@ -2498,7 +2501,7 @@ mod tests {
     fn unknown_enum_value_lists_the_allowed_ones() {
         let err = RunOptions::from_map(&opts(&[("search_engines", json!("bing"))])).unwrap_err();
         assert!(err.contains("bing"), "{err}");
-        assert!(err.contains("ddg") && err.contains("serper"), "{err}");
+        assert!(err.contains("ddg") && err.contains("parallel"), "{err}");
     }
 
     #[test]
@@ -2576,28 +2579,28 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("ddg") && err.contains("obscura"), "{err}");
-        let err = select_lanes(SearchEngines::Serper, None, None, d)
+        let err = select_lanes(SearchEngines::Parallel, None, None, d)
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("serper") && err.contains("SERPER_API_KEY"),
+            err.contains("parallel") && err.contains("PARALLEL_API_KEY"),
             "{err}"
         );
         let err = select_lanes(SearchEngines::Auto, None, None, d)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("SERPER_API_KEY"), "{err}");
+        assert!(err.contains("PARALLEL_API_KEY"), "{err}");
     }
 
     #[test]
     fn auto_lanes_follow_the_key_and_obscura() {
         let d = Duration::from_secs(1);
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let serper = Serper::new("fake-key".into()).unwrap();
+        let parallel = Parallel::new("fake-key".into(), "fast".into()).unwrap();
         let ids = |l: Vec<SearchLane>| l.iter().map(|l| l.id).collect::<Vec<_>>();
         assert_eq!(
-            ids(select_lanes(SearchEngines::Auto, None, Some(&serper), d).unwrap()),
-            vec!["serper"]
+            ids(select_lanes(SearchEngines::Auto, None, Some(&parallel), d).unwrap()),
+            vec!["parallel"]
         );
         let obscura = Obscura::stub();
         assert_eq!(
@@ -2606,13 +2609,13 @@ mod tests {
             "no key: DuckDuckGo alone"
         );
         assert_eq!(
-            ids(select_lanes(SearchEngines::Auto, Some(&obscura), Some(&serper), d).unwrap()),
-            vec!["serper"],
-            "a key: Serper alone, so no batch waits out a blocked DDG lane"
+            ids(select_lanes(SearchEngines::Auto, Some(&obscura), Some(&parallel), d).unwrap()),
+            vec!["parallel"],
+            "a key: Parallel alone, so no batch waits out a blocked DDG lane"
         );
         assert_eq!(
-            ids(select_lanes(SearchEngines::Serper, Some(&obscura), Some(&serper), d).unwrap()),
-            vec!["serper"]
+            ids(select_lanes(SearchEngines::Parallel, Some(&obscura), Some(&parallel), d).unwrap()),
+            vec!["parallel"]
         );
     }
 
@@ -2851,7 +2854,8 @@ mod tests {
                 extract_model: "test-model".into(),
                 planner_endpoint: "https://api.example/v1/chat/completions".into(),
                 planner_key: "test-key".into(),
-                serper_key: None,
+                parallel_key: None,
+                parallel_mode: "fast".into(),
                 llm_zdr: true,
             },
             None,

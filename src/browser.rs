@@ -566,66 +566,96 @@ fn percent_encoding_recover(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Search through Serper's Google results API (`google.serper.dev`).
+/// Search through Parallel's Search API (`api.parallel.ai`).
 #[derive(Debug, Clone)]
-pub struct Serper {
+pub struct Parallel {
     http: reqwest::Client,
     key: String,
+    mode: String,
     pub concurrency: usize,
 }
 
-/// Queries in flight at once on the Serper lane. The account reports a rate
-/// limit of 5 per second; at 8 in flight list runs drew 429s (2026-12-11).
-const SERPER_CONCURRENCY: usize = 5;
-const SERPER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Queries in flight at once on the Parallel lane; the default rate limit is
+/// 600 requests per minute.
+const PARALLEL_CONCURRENCY: usize = 6;
+const PARALLEL_TIMEOUT: Duration = Duration::from_secs(20);
+/// The API serves at most 20 results per request.
+const PARALLEL_MAX_RESULTS: usize = 20;
+const PARALLEL_SNIPPET_CHARS: usize = 600;
 
 #[derive(Deserialize)]
-struct SerperItem {
+struct ParallelItem {
     #[serde(default)]
-    title: String,
+    title: Option<String>,
     #[serde(default)]
-    link: String,
+    url: String,
     #[serde(default)]
-    snippet: String,
+    excerpts: Vec<String>,
 }
 
 #[derive(Deserialize)]
-struct SerperResponse {
+struct ParallelResponse {
     #[serde(default)]
-    organic: Vec<SerperItem>,
+    results: Vec<ParallelItem>,
 }
 
-/// The organic results of a Serper response body; other sections are ignored.
-fn parse_serper(body: &str, limit: usize) -> Result<Vec<Hit>> {
-    let parsed: SerperResponse = serde_json::from_str(body).with_context(|| {
+/// The request body for one query. No `objective`: it pulled results away
+/// from what each query targets. `max_results` only works inside
+/// `advanced_settings` (top level is a 422).
+fn parallel_body(query: &str, mode: &str, limit: usize) -> serde_json::Value {
+    let max_results = limit.clamp(1, PARALLEL_MAX_RESULTS);
+    serde_json::json!({
+        "search_queries": [query],
+        "mode": mode,
+        "max_chars_total": (max_results * PARALLEL_SNIPPET_CHARS).max(1000),
+        "advanced_settings": { "max_results": max_results },
+    })
+}
+
+/// Excerpts joined, whitespace collapsed, cut to the snippet budget.
+fn parallel_snippet(excerpts: &[String]) -> String {
+    let joined = excerpts.join(" … ");
+    let flat = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= PARALLEL_SNIPPET_CHARS {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(PARALLEL_SNIPPET_CHARS).collect();
+    cut.push('…');
+    cut
+}
+
+/// The results of a Parallel response body, in the API's relevance order.
+fn parse_parallel(body: &str, limit: usize) -> Result<Vec<Hit>> {
+    let parsed: ParallelResponse = serde_json::from_str(body).with_context(|| {
         format!(
-            "parsing Serper response: {}",
+            "parsing Parallel response: {}",
             body.chars().take(200).collect::<String>()
         )
     })?;
     Ok(parsed
-        .organic
+        .results
         .into_iter()
-        .filter(|i| !i.link.is_empty())
+        .filter(|i| !i.url.is_empty())
         .take(limit)
         .map(|i| Hit {
-            title: i.title,
-            url: i.link,
-            snippet: i.snippet,
+            title: i.title.unwrap_or_default(),
+            url: i.url,
+            snippet: parallel_snippet(&i.excerpts),
             engines: Vec::new(),
         })
         .collect())
 }
 
-impl Serper {
-    pub fn new(key: String) -> Result<Self> {
+impl Parallel {
+    pub fn new(key: String, mode: String) -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
-                .timeout(SERPER_TIMEOUT)
+                .timeout(PARALLEL_TIMEOUT)
                 .build()
-                .context("building the Serper HTTP client")?,
+                .context("building the Parallel HTTP client")?,
             key,
-            concurrency: SERPER_CONCURRENCY,
+            mode,
+            concurrency: PARALLEL_CONCURRENCY,
         })
     }
 
@@ -648,7 +678,7 @@ impl Serper {
         results.sort_by_key(|(i, ..)| *i);
         let failed = results.iter().filter(|r| r.3.is_some()).count();
         if let Some(first) = results.iter().find_map(|r| r.3.as_deref()) {
-            tracing::warn!(failed, queries = queries.len(), error = %first, "serper search failed");
+            tracing::warn!(failed, queries = queries.len(), error = %first, "parallel search failed");
         }
         results.into_iter().map(|(_, q, h, _)| (q, h)).collect()
     }
@@ -659,16 +689,16 @@ impl Serper {
         loop {
             let resp = self
                 .http
-                .post("https://google.serper.dev/search")
-                .header("X-API-KEY", &self.key)
-                .json(&serde_json::json!({ "q": query, "num": 10 }))
+                .post("https://api.parallel.ai/v1/search")
+                .header("x-api-key", &self.key)
+                .json(&parallel_body(query, &self.mode, limit))
                 .send()
                 .await
-                .context("sending Serper request")?;
+                .context("sending Parallel request")?;
             let status = resp.status();
-            let raw = resp.text().await.context("reading Serper response")?;
+            let raw = resp.text().await.context("reading Parallel response")?;
             if status.is_success() {
-                return parse_serper(&raw, limit);
+                return parse_parallel(&raw, limit);
             }
             if attempt == 0 && (status.is_server_error() || status.as_u16() == 429) {
                 attempt += 1;
@@ -676,7 +706,7 @@ impl Serper {
                 continue;
             }
             bail!(
-                "serper returned HTTP {status}: {}",
+                "parallel returned HTTP {status}: {}",
                 raw.chars().take(200).collect::<String>()
             );
         }
@@ -688,7 +718,7 @@ impl Serper {
 /// `Backend` decides who fetches pages; lanes decide who searches, and several
 /// run at once. Measured 2026-12-11: DuckDuckGo, Google, Startpage, Mojeek and
 /// Ecosia serve captchas to scraped traffic and Bing returns degraded results,
-/// so search goes through Serper's API, with DuckDuckGo kept as a free second lane.
+/// so search goes through Parallel's API, with DuckDuckGo kept as the keyless fallback.
 #[derive(Debug, Clone)]
 pub struct SearchLane {
     /// Short, stable identifier. Recorded in `Hit.engines` and used as part of
@@ -704,8 +734,8 @@ pub struct SearchLane {
 enum LaneEngine {
     /// DuckDuckGo's HTML endpoint, scraped through obscura.
     Ddg(Obscura),
-    /// Serper's Google results API.
-    Serper(Serper),
+    /// Parallel's Search API.
+    Parallel(Parallel),
 }
 
 /// Default per-lane deadline. Twenty seconds is roughly three times the
@@ -722,10 +752,10 @@ impl SearchLane {
         }
     }
 
-    pub fn serper(serper: Serper, deadline: Duration) -> Self {
+    pub fn parallel(parallel: Parallel, deadline: Duration) -> Self {
         Self {
-            id: "serper",
-            engine: LaneEngine::Serper(serper),
+            id: "parallel",
+            engine: LaneEngine::Parallel(parallel),
             deadline,
         }
     }
@@ -734,7 +764,7 @@ impl SearchLane {
     fn concurrency(&self) -> usize {
         match &self.engine {
             LaneEngine::Ddg(o) => o.concurrency,
-            LaneEngine::Serper(s) => s.concurrency,
+            LaneEngine::Parallel(s) => s.concurrency,
         }
     }
 
@@ -742,7 +772,7 @@ impl SearchLane {
     pub async fn search(&self, queries: &[String], limit: usize) -> Vec<(String, Vec<Hit>)> {
         let mut out = match &self.engine {
             LaneEngine::Ddg(o) => o.search_many(queries, limit).await,
-            LaneEngine::Serper(s) => s.search_many(queries, limit).await,
+            LaneEngine::Parallel(s) => s.search_many(queries, limit).await,
         };
         for (_, hits) in out.iter_mut() {
             for h in hits.iter_mut() {
@@ -888,7 +918,7 @@ impl Fetcher {
     /// Search every enabled lane concurrently and merge the results.
     ///
     /// Searching is not the fetch backend's job: obscura batches DuckDuckGo
-    /// result pages into one process and Serper has a purpose-built endpoint,
+    /// result pages into one process and Parallel has a purpose-built endpoint,
     /// and running both is strictly better than picking one — a URL two
     /// engines return is a free prior that costs no Jev tokens. Neither
     /// benefits from the plain-HTTP path, which would just be scraping a SERP
@@ -2637,17 +2667,20 @@ mod tests {
 
         let cache = crate::search_cache::SearchCache::new(&dir, Duration::from_secs(600));
         cache.put(
-            "serper",
+            "parallel",
             "decidim partners",
             5,
-            &[hit("A", "https://a.example/", "s", "serper")],
+            &[hit("A", "https://a.example/", "s", "parallel")],
         );
 
         // The cache means the lane is never asked to search; the key is a placeholder.
-        let serper = Serper::new("test-key".into()).unwrap();
+        let parallel = Parallel::new("test-key".into(), "fast".into()).unwrap();
         let fetcher = Fetcher::new(test_backend(), Duration::from_secs(1))
             .unwrap()
-            .with_lanes(vec![SearchLane::serper(serper, Duration::from_millis(50))])
+            .with_lanes(vec![SearchLane::parallel(
+                parallel,
+                Duration::from_millis(50),
+            )])
             .with_search_cache(Some(cache));
 
         let out = fetcher
@@ -2660,7 +2693,7 @@ mod tests {
         );
         assert_eq!(out[0].1.len(), 1);
         assert_eq!(out[0].1[0].url, "https://a.example/");
-        assert_eq!(out[0].1[0].engines, vec!["serper".to_string()]);
+        assert_eq!(out[0].1[0].engines, vec!["parallel".to_string()]);
 
         let (hits, misses, bytes) = fetcher.search_cache.as_ref().unwrap().summary();
         assert_eq!((hits, misses), (1, 0));
@@ -2696,24 +2729,56 @@ mod tests {
     }
 
     #[test]
-    fn parse_serper_maps_organic_results_to_hits() {
-        let body = r#"{"organic":[
-            {"title":"A","link":"https://a.example/","snippet":"about a","position":1},
-            {"title":"B","link":"https://b.example/","position":2,"date":"1 day ago"},
-            {"title":"C","link":"https://c.example/","snippet":"c"}],
-            "knowledgeGraph":{"title":"x"},"credits":1}"#;
-        let hits = parse_serper(body, 2).unwrap();
-        assert_eq!(hits.len(), 2, "limit applies");
+    fn parse_parallel_maps_results_to_hits() {
+        let long = "word ".repeat(300);
+        let body = format!(
+            r#"{{"search_id":"s","results":[
+            {{"url":"https://a.example/","title":"A","publish_date":"2024-01-15","excerpts":["first  line\n","second"]}},
+            {{"url":"https://b.example/","title":null,"publish_date":null}},
+            {{"url":"","title":"skipped","excerpts":["x"]}},
+            {{"url":"https://c.example/","title":"C","excerpts":["{long}"]}},
+            {{"url":"https://d.example/","title":"D","excerpts":["d"]}}],
+            "session_id":"x","warnings":null}}"#
+        );
+        let hits = parse_parallel(&body, 3).unwrap();
+        assert_eq!(hits.len(), 3, "empty url skipped, limit applied");
         assert_eq!(hits[0].url, "https://a.example/");
-        assert_eq!(hits[0].snippet, "about a");
-        assert_eq!(hits[1].snippet, "", "a missing snippet is empty");
+        assert_eq!(hits[0].snippet, "first line … second");
+        assert_eq!(hits[1].title, "", "a missing title is empty");
+        assert_eq!(
+            hits[1].snippet, "",
+            "missing excerpts give an empty snippet"
+        );
+        assert_eq!(hits[2].url, "https://c.example/");
+        assert_eq!(hits[2].snippet.chars().count(), 601);
+        assert!(hits[2].snippet.ends_with('…'));
     }
 
     #[test]
-    fn parse_serper_tolerates_empty_and_missing_organic() {
-        assert!(parse_serper(r#"{"organic":[]}"#, 10).unwrap().is_empty());
-        assert!(parse_serper(r#"{"credits":1}"#, 10).unwrap().is_empty());
-        assert!(parse_serper("not json", 10).is_err());
+    fn parse_parallel_tolerates_empty_and_invalid() {
+        assert!(parse_parallel(r#"{"results":[]}"#, 10).unwrap().is_empty());
+        assert!(
+            parse_parallel(r#"{"search_id":"s"}"#, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_parallel("not json", 10).is_err());
+    }
+
+    #[test]
+    fn parallel_body_nests_and_clamps_max_results() {
+        let b = parallel_body("q", "fast", 50);
+        assert_eq!(b["search_queries"], serde_json::json!(["q"]));
+        assert_eq!(b["mode"], "fast");
+        assert_eq!(b["advanced_settings"]["max_results"], 20);
+        assert_eq!(b["max_chars_total"], 12000, "from the clamped count");
+        assert!(b.get("max_results").is_none(), "top level is a 422");
+        assert!(b.get("objective").is_none());
+        let b = parallel_body("q", "turbo", 0);
+        assert_eq!(b["mode"], "turbo");
+        assert_eq!(b["advanced_settings"]["max_results"], 1);
+        assert_eq!(b["max_chars_total"], 1000, "floor");
+        assert_eq!(parallel_body("q", "fast", 8)["max_chars_total"], 4800);
     }
 
     #[test]
@@ -2721,10 +2786,10 @@ mod tests {
         install_crypto();
         // The id is part of the cache key and of `Hit.engines`; changing one
         // silently invalidates cached entries and breaks engine reporting.
-        let serper = Serper::new("k".into()).unwrap();
+        let parallel = Parallel::new("k".into(), "fast".into()).unwrap();
         assert_eq!(
-            SearchLane::serper(serper, DEFAULT_LANE_DEADLINE).id,
-            "serper"
+            SearchLane::parallel(parallel, DEFAULT_LANE_DEADLINE).id,
+            "parallel"
         );
         assert_eq!(DEFAULT_LANE_DEADLINE, Duration::from_secs(20));
     }
@@ -2879,33 +2944,33 @@ mod tests {
             hit("A", "https://www.a.example/x/", "short", "ddg"),
             hit("B", "https://b.example/", "b snippet", "ddg"),
         ];
-        let serper = vec![hit(
+        let parallel = vec![hit(
             "A",
             "http://a.example/x?utm_source=news",
             "a much longer snippet",
-            "serper",
+            "parallel",
         )];
 
-        let merged = merge_hits(vec![ddg, serper], 0);
+        let merged = merge_hits(vec![ddg, parallel], 0);
         assert_eq!(merged.len(), 2, "the two forms of A are one page");
         let a = &merged[0];
-        assert_eq!(a.engines, vec!["ddg".to_string(), "serper".to_string()]);
+        assert_eq!(a.engines, vec!["ddg".to_string(), "parallel".to_string()]);
         assert_eq!(a.snippet, "a much longer snippet", "longer snippet wins");
         assert_eq!(a.url, "https://www.a.example/x/", "first form is kept");
     }
 
     #[test]
     fn merge_hits_keeps_the_best_position_and_fills_empty_titles() {
-        // A is third on ddg and first on serper, so it should outrank B.
+        // A is third on ddg and first on parallel, so it should outrank B.
         let ddg = vec![
             hit("B", "https://b.example/", "", "ddg"),
             hit("C", "https://c.example/", "", "ddg"),
             hit("", "https://a.example/", "", "ddg"),
         ];
-        let serper = vec![hit("A title", "https://a.example/", "", "serper")];
+        let parallel = vec![hit("A title", "https://a.example/", "", "parallel")];
 
-        let merged = merge_hits(vec![ddg, serper], 0);
-        // A was third on ddg and first on serper, and two engines returned it:
+        let merged = merge_hits(vec![ddg, parallel], 0);
+        // A was third on ddg and first on parallel, and two engines returned it:
         // best position plus agreement puts it ahead of B, which only ddg
         // ranked first.
         assert_eq!(merged[0].url, "https://a.example/");

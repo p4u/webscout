@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use crate::browser::{Backend, Fetcher, Obscura, Serper};
+use crate::browser::{Backend, Fetcher, Obscura, Parallel};
 use crate::config::Tunables;
 use crate::config::{Credentials, SearchEngines, Sources};
 use crate::llm::{Llm, ThinkingControl};
@@ -322,11 +322,16 @@ struct Cli {
     #[arg(long, env = "WEBSCOUT_PLANNER_THINKING_CONTROL")]
     planner_thinking_control: Option<ThinkingControl>,
 
-    /// Serper API key (Google results). Falls back to $SERPER_API_KEY.
+    /// Parallel API key. Falls back to $PARALLEL_API_KEY.
     ///
-    /// Supplying one adds the Serper search lane beside DuckDuckGo.
+    /// Supplying one makes Parallel the search engine under `auto`.
     #[arg(long, value_name = "KEY")]
-    serper_key: Option<String>,
+    parallel_key: Option<String>,
+
+    /// Parallel search mode (fast, turbo, basic, advanced).
+    /// Falls back to $WEBSCOUT_PARALLEL_MODE; `fast` by default.
+    #[arg(long, value_name = "MODE")]
+    parallel_mode: Option<String>,
 
     /// Send OpenRouter calls only to zero-data-retention endpoints.
     /// Falls back to $WEBSCOUT_LLM_ZDR; on by default.
@@ -392,13 +397,13 @@ struct Cli {
 
     /// Which search engines to use.
     ///
-    /// `auto` (default) uses Serper when a Serper key is present, else
+    /// `auto` (default) uses Parallel when a Parallel key is present, else
     /// DuckDuckGo through obscura. Pin one engine to compare them on the
     /// same mission.
     ///
     /// Measured 2026-12-11: DuckDuckGo, Google, Startpage, Mojeek and Ecosia
     /// serve captchas to scraped traffic and Bing returns degraded results,
-    /// so Serper's API is the primary engine.
+    /// so Parallel's API is the primary engine.
     #[arg(
         long,
         value_enum,
@@ -565,14 +570,15 @@ async fn run(cli: Cli) -> Result<i32> {
         extract_model: cli.extract_model.as_deref(),
         planner_endpoint: cli.planner_endpoint.as_deref(),
         planner_key: cli.planner_key.as_deref(),
-        serper_key: cli.serper_key.as_deref(),
+        parallel_key: cli.parallel_key.as_deref(),
+        parallel_mode: cli.parallel_mode.as_deref(),
         llm_zdr: Some(cli.llm_zdr),
     })?;
 
-    // Searching and fetching are separate: a Serper key adds a search lane and
+    // Searching and fetching are separate: a Parallel key picks the search lane and
     // never replaces obscura, which fetches pages and drives the DuckDuckGo lane.
-    let serper = match creds.serper_key.clone() {
-        Some(key) => Some(Serper::new(key)?),
+    let parallel = match creds.parallel_key.clone() {
+        Some(key) => Some(Parallel::new(key, creds.parallel_mode.clone())?),
         None => None,
     };
     let obscura = {
@@ -592,7 +598,7 @@ async fn run(cli: Cli) -> Result<i32> {
     let lanes = api::select_lanes(
         cli.search_engines,
         obscura.as_ref(),
-        serper.as_ref(),
+        parallel.as_ref(),
         tune.search_lane_timeout,
     )?;
     tracing::info!(

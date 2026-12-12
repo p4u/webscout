@@ -43,7 +43,8 @@ docker run --rm -p 8080:8080 \
 | `WEBSCOUT_DATA_DIR` | no | where the run log behind the Statistics tab is kept (`runs.jsonl`; `/data` in the image — mount a volume there) |
 | `WEBSCOUT_MCP_TOKEN` | to enable MCP | bearer token every MCP client must send; unset disables `/mcp` |
 | `WEBSCOUT_MCP_MAX_RUNNING` | no | MCP searches allowed at once (default 4) |
-| `SERPER_API_KEY` | recommended | enables the Serper (Google results) search lane; without it only DuckDuckGo searches, which currently serves bot checks |
+| `PARALLEL_API_KEY` | recommended | enables the Parallel Search API lane; without it only DuckDuckGo searches, which currently serves bot checks |
+| `WEBSCOUT_PARALLEL_MODE` | no | Parallel search mode, `fast` by default (about $1 per 1k requests, ~0.7 s, handles Spanish); `turbo` is English/Japanese only; `basic`/`advanced` cost 5x |
 | `PORT` | no | listening port (default 8080; platforms set it) |
 
 `/api/health` stays open for health checks.
@@ -926,7 +927,7 @@ question* is being asked rather than compromising between them.
 | `--enrich-batch N` | 25 | Override the profile default for entities enriched per round. |
 | `--thinking-control MODE` | `auto` | How to tell the writer endpoint to stop reasoning. `auto` uses the OpenRouter form for `openrouter.ai`, nothing elsewhere. `vllm` sends `chat_template_kwargs.enable_thinking` — measured 2026-09-18: switching this off cut an extraction call from **58.3 s / 7,713 tokens** (23,631 chars of reasoning) to **1.4 s / 48 tokens** with identical records. `effort` sends `reasoning_effort: medium/none`. `openrouter` sends `reasoning.effort/enabled`. `off` sends nothing. Also `$WEBSCOUT_THINKING_CONTROL`. |
 | `--planner-thinking-control MODE` | writer's value | Same options as `--thinking-control`, for the planner transport. Also `$WEBSCOUT_PLANNER_THINKING_CONTROL`. |
-| `--search-engines auto\|ddg\|serper` | `auto` | Which search engines to run. `auto` uses Serper when a key is present, else DuckDuckGo. Pin to one engine to compare them on the same mission or to skip a dependency. |
+| `--search-engines auto\|ddg\|parallel` | `auto` | Which search engines to run. `auto` uses Parallel when a key is present, else DuckDuckGo. Pin to one engine to compare them on the same mission or to skip a dependency. |
 | `--no-search-cache` | off | Do not read or write the on-disk search cache. Useful when the cached results may be stale for time-sensitive queries. |
 | `--search-cache-ttl SECONDS` | 21600 | How long a cached search response stays usable. Defaults to 6 hours. Also `$WEBSCOUT_SEARCH_CACHE_TTL`. |
 | `--url URL` (repeatable) | off | Read this URL directly instead of searching. On an answer mission the given pages are the whole evidence base (still injection-screened — a page you name gets no exemption); on a harvest they are depth-1 seeds beside the search. |
@@ -1171,7 +1172,7 @@ uses that plain form specifically so compose can read it.
 
 ### Obscura and search lanes
 
-The Serper search lane needs only `SERPER_API_KEY`.  The DuckDuckGo lane and all
+The Parallel search lane needs only `PARALLEL_API_KEY`.  The DuckDuckGo lane and all
 page fetching use obscura, which must be on `PATH` (the image ships it).
 
 To supply a host obscura, mount the directory containing the `obscura` and
@@ -1186,7 +1187,7 @@ volumes:
 
 ### Search cache
 
-A named Docker volume (`search_cache`) persists the 6-hour DuckDuckGo/Serper
+A named Docker volume (`search_cache`) persists the 6-hour DuckDuckGo/Parallel
 result cache across container restarts, so repeated or similar queries do not
 hammer the search engines.
 
@@ -1391,7 +1392,8 @@ and makes the artifact itself the secret.
 | `--planner-model` | `WEBSCOUT_PLANNER_MODEL` | no — routes plan / parse / re-aim / query writing to a separate model |
 | `--planner-endpoint` | `WEBSCOUT_PLANNER_ENDPOINT` | no — separate host for the planner; defaults to the writer's endpoint |
 | `--planner-key` | `WEBSCOUT_PLANNER_KEY` | no — API key for the planner endpoint; defaults to the writer's key |
-| `--serper-key` | `SERPER_API_KEY` | no — enables the Serper search lane |
+| `--parallel-key` | `PARALLEL_API_KEY` | no — enables the Parallel search lane |
+| `--parallel-mode` | `WEBSCOUT_PARALLEL_MODE` | no — Parallel search mode, default `fast` |
 
 Missing required keys fail before any work starts, naming both ways to supply them.
 Non-HTTPS endpoints are rejected unless they are localhost, since credentials ride on
@@ -1444,17 +1446,17 @@ removed (2026-12-11): it returned nothing on bot-protected sites obscura reads.
 ### Search lanes
 
 Fetching and searching are separate concerns. Obscura reads pages; search lanes
-query search engines. Lanes run concurrently — Serper and DuckDuckGo — and their
+query search engines. Lanes run concurrently — Parallel and DuckDuckGo — and their
 results are merged by URL before any Jev triage runs. One slow or failing lane
 never discards another's results: each has a 20 s deadline of its own.
 
 Measured 2026-12-11: DuckDuckGo, Google, Startpage, Mojeek and Ecosia serve
 captchas to scraped traffic and Bing returns degraded results, so the primary
-lane is Serper's API (`POST https://google.serper.dev/search`, Google results,
-`SERPER_API_KEY`). The DuckDuckGo lane stays as a free second opinion and simply
-returns nothing while blocked. Adding an engine is a `LaneEngine` variant.
+lane is Parallel's Search API (`POST https://api.parallel.ai/v1/search`,
+`PARALLEL_API_KEY`, one request per query, up to 20 results). The DuckDuckGo
+lane stays as the keyless fallback and simply returns nothing while blocked. Adding an engine is a `LaneEngine` variant.
 
-`--search-engines auto|ddg|serper` — `auto` (default) uses Serper when a key is
+`--search-engines auto|ddg|parallel` — `auto` (default) uses Parallel when a key is
 present and DuckDuckGo otherwise. A batch waits for its slowest lane, so the
 blocked DDG lane used to cost every search its full 20 s deadline (measured
 2026-12-11: 21 of a 24 s answer run); pin `ddg` to try it anyway.

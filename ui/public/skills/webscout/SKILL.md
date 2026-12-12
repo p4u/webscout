@@ -79,7 +79,7 @@ To hand the user a file, use `format`: `csv` (a spreadsheet, with a source colum
 | `no_follow` | true / false | For lists: do not open the links found on list pages. Faster, may find fewer items. |
 | `no_search_cache` | true / false | Ignore search results cached in the last few hours. Use it when something changed very recently. |
 
-Everything else (search engines, thresholds, batch sizes, models) goes in the `options` object and is rarely worth touching; `list_search_options` describes every option with its default and range. The ones occasionally useful: `search_engines` (`auto`, `ddg`, `serper`) to pin one engine, and `llm_model` / `planner_model` / `extract_model` to try different models for writing, planning or list extraction.
+Everything else (search engines, thresholds, batch sizes, models) goes in the `options` object and is rarely worth touching; `list_search_options` describes every option with its default and range. The ones occasionally useful: `search_engines` (`auto`, `ddg`, `parallel`) to pin one engine, and `llm_model` / `planner_model` / `extract_model` to try different models for writing, planning or list extraction.
 
 ## Cost and time
 

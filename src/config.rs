@@ -47,7 +47,9 @@ pub struct Sources<'a> {
     pub planner_endpoint: Option<&'a str>,
     /// API key for the planner endpoint. Defaults to `llm_key` when unset.
     pub planner_key: Option<&'a str>,
-    pub serper_key: Option<&'a str>,
+    pub parallel_key: Option<&'a str>,
+    /// Parallel search mode (`fast`, `turbo`, ...); `fast` when unset.
+    pub parallel_mode: Option<&'a str>,
     /// Route OpenRouter calls to zero-data-retention endpoints; on when unset.
     pub llm_zdr: Option<bool>,
 }
@@ -72,8 +74,10 @@ pub struct Credentials {
     pub planner_endpoint: String,
     /// API key for the planner endpoint; defaults to `llm_key`.
     pub planner_key: String,
-    /// Present only when supplied; its presence enables the Serper search lane.
-    pub serper_key: Option<String>,
+    /// Present only when supplied; its presence enables the Parallel search lane.
+    pub parallel_key: Option<String>,
+    /// Mode sent to the Parallel Search API.
+    pub parallel_mode: String,
     /// Route OpenRouter calls to zero-data-retention endpoints only.
     pub llm_zdr: bool,
 }
@@ -178,7 +182,9 @@ impl Credentials {
             extract_model,
             planner_endpoint,
             planner_key,
-            serper_key: pick(s.serper_key, "SERPER_API_KEY"),
+            parallel_key: pick(s.parallel_key, "PARALLEL_API_KEY"),
+            parallel_mode: pick(s.parallel_mode, "WEBSCOUT_PARALLEL_MODE")
+                .unwrap_or_else(|| "fast".to_string()),
             llm_zdr: s.llm_zdr.unwrap_or(true),
         };
 
@@ -403,8 +409,8 @@ pub enum SearchEngines {
     Auto,
     /// DuckDuckGo only (needs obscura).
     Ddg,
-    /// Serper (Google results API) only; needs a Serper key.
-    Serper,
+    /// Parallel (Search API) only; needs a Parallel key.
+    Parallel,
 }
 
 /// Everything that decides how deep the scout digs and where it draws its lines.

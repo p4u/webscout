@@ -49,6 +49,6 @@ services:
 
 volumes:
   # The search cache survives container restarts.  webscout stores 6-hour
-  # cached DuckDuckGo and Serper results here to avoid hammering search engines
+  # cached DuckDuckGo and Parallel results here to avoid hammering search engines
   # on repeated or similar queries.
   search_cache:

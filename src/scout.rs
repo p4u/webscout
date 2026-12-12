@@ -2011,10 +2011,10 @@ pub fn enrich_goal(m: &Mission, entity: &str, field: &str) -> String {
 /// or completeness, produce the hits for each pair.
 ///
 /// This exists because the two search backends have different ordering
-/// guarantees (Obscura preserves input order, Serper completes as it can) and
+/// guarantees (Obscura preserves input order, Parallel completes as it can) and
 /// either may drop pairs whose search errored. Zipping by position, which is
 /// what enrich_round used to do, silently paired entity A with entity B's
-/// pages under Serper. Callers should always route through this helper (or an
+/// pages under Parallel. Callers should always route through this helper (or an
 /// equivalent lookup by exact query string) instead of `.enumerate()`ing the
 /// fetcher's return value.
 pub(crate) fn pair_hits_by_query(
@@ -12658,7 +12658,7 @@ impl Scout {
         // H1 regression: enrichment used to zip `searches` against `pairs` by
         // position. That is only correct if the fetcher's `search_many`
         // preserves input order AND never drops empty queries — neither is
-        // guaranteed across backends (the Serper path is `buffer_unordered`
+        // guaranteed across backends (the Parallel path is `buffer_unordered`
         // and completes in whatever order requests finish). Key by the exact
         // query string issued for each pair instead. See
         // `pair_hits_by_query` for the pure pairing helper.

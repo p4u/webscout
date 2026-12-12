@@ -297,7 +297,7 @@ mod tests {
         // Case and spacing differences are the same search.
         assert!(cache.get("ddg", "decidim partners", 8).is_some());
         // A different lane or limit is a different search.
-        assert!(cache.get("serper", "decidim partners", 8).is_none());
+        assert!(cache.get("parallel", "decidim partners", 8).is_none());
         assert!(cache.get("ddg", "decidim partners", 20).is_none());
     }
 
@@ -368,7 +368,7 @@ mod tests {
     fn cache_key_is_stable_and_distinguishes_inputs() {
         assert_eq!(cache_key("ddg", "a b", 8), cache_key("ddg", " A  B ", 8));
         assert_ne!(cache_key("ddg", "a b", 8), cache_key("ddg", "a b", 9));
-        assert_ne!(cache_key("ddg", "a b", 8), cache_key("serper", "a b", 8));
+        assert_ne!(cache_key("ddg", "a b", 8), cache_key("parallel", "a b", 8));
         assert_eq!(cache_key("ddg", "a b", 8).len(), 16);
     }
 }
