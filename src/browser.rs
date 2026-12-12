@@ -817,7 +817,10 @@ impl Parallel {
                 domains = step.include_domains.len(),
                 "Parallel refused the source policy; re-sending with a narrower one"
             );
-            let again = self.search_batch(&rejected, limit, Some(&step)).await;
+            // The last step sends the open-web body itself, in case what was
+            // refused is the academic request and not its policy.
+            let body_policy = if step.restricts() { Some(&step) } else { None };
+            let again = self.search_batch(&rejected, limit, body_policy).await;
             for r in again {
                 if let Some(slot) = results.iter_mut().find(|s| s.1 == r.1) {
                     *slot = r;
@@ -1291,7 +1294,8 @@ impl Fetcher {
                     if let Some(p) = degraded {
                         self.policy_degraded
                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                        self.set_policy(Some(p));
+                        // Degraded to no restriction: back to the open-web request.
+                        self.set_policy(Some(p).filter(|p| p.restricts()));
                     }
                     for (q, hits) in results {
                         if let Some(cache) = &self.search_cache
@@ -3130,6 +3134,8 @@ mod tests {
         };
         assert_eq!(c.degrade_steps(), vec![SourcePolicy::default()]);
         assert!(SourcePolicy::default().degrade_steps().is_empty());
+        // The last step's body is the open-web one.
+        assert_eq!(parallel_body("q", "fast", 8, None)["max_chars_total"], 4800);
     }
 
     #[test]
