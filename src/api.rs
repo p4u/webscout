@@ -120,6 +120,7 @@ pub struct UsageSnapshot {
     pub jev_cost_usd: f64,
     pub llm: LlmUsage,
     pub planner: LlmUsage,
+    pub openalex_usd: f64,
 }
 
 impl UsageSnapshot {
@@ -132,7 +133,20 @@ impl UsageSnapshot {
             jev_cost_usd,
             llm: scout.llm.stats(),
             planner: scout.planner.stats(),
+            openalex_usd: scout.scholar.budget.usd(),
         }
+    }
+
+    /// Metered total, by the rule of `Stats::total_cost_usd`.
+    pub fn total_cost_usd(&self) -> Option<f64> {
+        crate::types::metered_cost_usd(
+            self.jev_cost_usd,
+            &[
+                (self.llm.requests, self.llm.cost_usd),
+                (self.planner.requests, self.planner.cost_usd),
+            ],
+            self.openalex_usd,
+        )
     }
 
     /// The same numbers as a finished run reports.
@@ -159,6 +173,7 @@ impl UsageSnapshot {
                 reasoning_tokens: st.planner_reasoning_tokens,
                 cost_usd: st.planner_cost_usd,
             },
+            openalex_usd: st.openalex_usd,
         }
     }
 }
@@ -2949,6 +2964,7 @@ mod tests {
                 reasoning_tokens: 3_900,
                 cost_usd: Some(0.0104),
             },
+            openalex_usd: 0.0,
         }
     }
 

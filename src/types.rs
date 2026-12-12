@@ -1197,6 +1197,39 @@ pub struct Stats {
     pub scholarly_429s: usize,
     #[serde(default)]
     pub scholarly_backoff_ms: u64,
+
+    /// Metered spend (Jev + LLM slots + OpenAlex), set once at the end of a
+    /// run; `None` when a slot that ran reported no price. Search and
+    /// page-reader API charges are not metered.
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+}
+
+impl Stats {
+    /// The metered total of this run (see `metered_cost_usd`).
+    pub fn total_cost_usd(&self) -> Option<f64> {
+        metered_cost_usd(
+            self.jev_cost_usd,
+            &[
+                (self.llm_requests, self.llm_cost_usd),
+                (self.planner_requests, self.planner_cost_usd),
+            ],
+            self.openalex_usd,
+        )
+    }
+}
+
+/// Jev + each LLM slot `(requests, reported cost)` + OpenAlex. A slot that
+/// made requests and reported no price makes the sum unknowable, not smaller;
+/// a slot that made none contributed nothing.
+pub fn metered_cost_usd(jev: f64, slots: &[(usize, Option<f64>)], openalex: f64) -> Option<f64> {
+    let mut sum = jev + openalex;
+    for &(requests, cost) in slots {
+        if requests > 0 {
+            sum += cost?;
+        }
+    }
+    Some(sum)
 }
 
 /// Accumulated time and call count for one stage.
@@ -1617,6 +1650,26 @@ mod tests {
             Mission::stored_entity_field(MissionKind::Harvest, "official_website"),
             "official_website"
         );
+    }
+
+    #[test]
+    fn total_cost_adds_openalex_and_is_unknown_when_a_slot_was_silent() {
+        let mut st = Stats {
+            jev_cost_usd: 0.0037,
+            llm_requests: 3,
+            llm_cost_usd: Some(0.0021),
+            openalex_usd: 0.001,
+            ..Default::default()
+        };
+        let total = st.total_cost_usd().expect("every slot that ran reported");
+        assert!((total - 0.0068).abs() < 1e-9, "{total}");
+        st.planner_requests = 1;
+        assert_eq!(st.total_cost_usd(), None);
+        // Old reports have no `cost_usd`.
+        let mut v = serde_json::to_value(Stats::default()).unwrap();
+        v.as_object_mut().unwrap().remove("cost_usd");
+        let old: Stats = serde_json::from_value(v).unwrap();
+        assert_eq!(old.cost_usd, None);
     }
 
     #[test]

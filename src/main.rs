@@ -838,20 +838,6 @@ fn llm_extras(cost_usd: Option<f64>, reasoning_tokens: usize) -> String {
 
 /// What the whole run cost, or `None` if any component's endpoint stayed quiet.
 ///
-/// A partial total would be read as a total. An endpoint that reported nothing
-/// makes the sum unknowable, not smaller — except when it made no requests at
-/// all, in which case it contributed nothing and the sum still stands.
-fn total_cost_usd(st: &crate::types::Stats) -> Option<f64> {
-    let part = |requests: usize, cost: Option<f64>| match (requests, cost) {
-        (0, _) => Some(0.0),
-        (_, some) => some,
-    };
-    Some(
-        st.jev_cost_usd
-            + part(st.llm_requests, st.llm_cost_usd)?
-            + part(st.planner_requests, st.planner_cost_usd)?,
-    )
-}
 
 /// What a run cost, in tokens and seconds, split by subsystem.
 ///
@@ -894,7 +880,7 @@ fn run_summary(report: &crate::types::ScoutReport) -> String {
             llm_extras(st.planner_cost_usd, st.planner_reasoning_tokens)
         );
     }
-    if let Some(total) = total_cost_usd(st) {
+    if let Some(total) = st.total_cost_usd() {
         let _ = writeln!(s, "  Cost    ${total:.4} total");
     }
     let _ = writeln!(
@@ -1075,7 +1061,7 @@ fn init_logging(cli: &Cli) {
 mod main_tests {
     use super::{
         RoundLimit, check_query_args, commas, component_of, default_log_level, llm_extras,
-        parse_round_limit, run_summary, total_cost_usd,
+        parse_round_limit, run_summary,
     };
 
     #[test]
@@ -1169,7 +1155,7 @@ mod main_tests {
             planner_cost_usd: Some(0.0104),
             ..Default::default()
         };
-        let total = total_cost_usd(&st).expect("all three reported");
+        let total = st.total_cost_usd().expect("all three reported");
         assert!((total - 0.0162).abs() < 1e-9, "{total}");
     }
 
@@ -1182,7 +1168,7 @@ mod main_tests {
             ..Default::default()
         };
         assert_eq!(
-            total_cost_usd(&st),
+            st.total_cost_usd(),
             None,
             "a partial total would be read as a total"
         );
@@ -1200,7 +1186,7 @@ mod main_tests {
             planner_cost_usd: None,
             ..Default::default()
         };
-        let total = total_cost_usd(&st).expect("the planner spent nothing");
+        let total = st.total_cost_usd().expect("the planner spent nothing");
         assert!((total - 0.0058).abs() < 1e-9, "{total}");
     }
 

@@ -6905,6 +6905,7 @@ impl Scout {
             );
         }
         report.stats.elapsed_secs = started.elapsed().as_secs_f64();
+        report.stats.cost_usd = report.stats.total_cost_usd();
         report.stats.stage_ms = self.timings.snapshot();
 
         self.emit_progress(

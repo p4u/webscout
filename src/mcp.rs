@@ -1064,14 +1064,21 @@ fn secs(ms: u64) -> f64 {
 /// Total spend, or `None` when a component that ran never reported a price:
 /// a partial sum would be read as the total.
 fn total_cost(u: &UsageSnapshot) -> Option<f64> {
-    let mut sum = u.jev_cost_usd;
-    for part in [&u.llm, &u.planner] {
-        if part.requests == 0 {
-            continue;
-        }
-        sum += part.cost_usd?;
-    }
-    Some((sum * 1e6).round() / 1e6)
+    u.total_cost_usd().map(round_usd)
+}
+
+fn round_usd(usd: f64) -> f64 {
+    (usd * 1e6).round() / 1e6
+}
+
+/// A finished run's metered cost; an old report without `cost_usd` is
+/// recomputed from its stats.
+fn report_cost(report: &ScoutReport) -> Option<f64> {
+    report
+        .stats
+        .cost_usd
+        .or_else(|| report.stats.total_cost_usd())
+        .map(round_usd)
 }
 
 fn cost_json(u: &UsageSnapshot) -> Value {
@@ -1240,16 +1247,7 @@ async fn result_for(job: Arc<Job>, args: &Map<String, Value>, wait: u64) -> Valu
             if detail == "full" {
                 tool_json(full_json(&job, &shown))
             } else {
-                let read_as = report
-                    .follow_up
-                    .as_ref()
-                    .map(|f| format!("(Asked as a follow-up; answered as: {})\n\n", f.standalone))
-                    .unwrap_or_default();
-                tool_text(format!(
-                    "{read_as}{}{}",
-                    simple_text(&shown),
-                    follow_up_hint(&job.id)
-                ))
+                tool_simple(simple_json(&job.id, &shown))
             }
         }
     }
@@ -1332,6 +1330,47 @@ fn simple_text(shown: &Shown) -> String {
     body
 }
 
+/// The footer of a simple result: outcome, time and metered cost.
+fn simple_footer(report: &ScoutReport) -> String {
+    let secs = report.stats.elapsed_secs.round() as u64;
+    match report_cost(report) {
+        Some(c) => format!("(outcome {} · {secs} s · ${c:.4})", report.outcome.as_str()),
+        None => format!("(outcome {} · {secs} s)", report.outcome.as_str()),
+    }
+}
+
+/// `detail: simple`. `text` is the whole simple result and is also the text
+/// block: Claude Code forwards only `structuredContent`, other clients only
+/// `content`, so each channel must be complete on its own.
+fn simple_json(id: &str, shown: &Shown) -> Value {
+    let report = &shown.report;
+    let read_as = report
+        .follow_up
+        .as_ref()
+        .map(|f| format!("(Asked as a follow-up; answered as: {})\n\n", f.standalone))
+        .unwrap_or_default();
+    let text = format!(
+        "{read_as}{}\n\n{}{}",
+        simple_text(shown).trim_end(),
+        simple_footer(report),
+        follow_up_hint(id)
+    );
+    json!({
+        "request_id": id,
+        "status": "finished",
+        "outcome": report.outcome.as_str(),
+        "cost_usd": report_cost(report),
+        "elapsed_seconds": secs((report.stats.elapsed_secs * 1000.0).round() as u64),
+        "text": text,
+    })
+}
+
+/// A simple result: its `text` as the text block, the object as structured.
+fn tool_simple(v: Value) -> Value {
+    let text = v["text"].as_str().unwrap_or_default().to_string();
+    json!({"content": [{"type": "text", "text": text}], "structuredContent": v})
+}
+
 fn full_json(job: &Job, shown: &Shown) -> Value {
     let report = &shown.report;
     let usage = UsageSnapshot::from_stats(&report.stats);
@@ -1351,6 +1390,7 @@ fn full_json(job: &Job, shown: &Shown) -> Value {
         "notes": report.notes,
         "quarantined_sources": report.quarantined_sources,
         "cost": cost_json(&usage),
+        "cost_usd": report_cost(report),
         "elapsed_seconds": secs((report.stats.elapsed_secs * 1000.0).round() as u64),
         "stats": report.stats,
         "mission": report.mission,
@@ -1598,6 +1638,63 @@ mod tests {
         assert_eq!(total_cost(&u), Some(0.0025));
         u.planner.requests = 1;
         assert_eq!(total_cost(&u), None);
+    }
+
+    /// Each channel of a simple result is complete on its own: Claude Code
+    /// reads only `structuredContent`, other clients only the text block.
+    #[test]
+    fn a_simple_result_carries_the_text_and_cost_in_both_channels() {
+        let mut r = ScoutReport {
+            query: "q".into(),
+            mission: Default::default(),
+            outcome: crate::types::Outcome::Partial,
+            records: vec![],
+            answer: Some("1. The website is https://ceesg.gal/ [1].".into()),
+            evidence: vec![],
+            sources: vec![],
+            quarantined_sources: vec![],
+            notes: vec![],
+            stats: Default::default(),
+            follow_up: None,
+            run_date: None,
+            papers: Default::default(),
+        };
+        r.stats.jev_cost_usd = 0.0089;
+        r.stats.elapsed_secs = 34.2;
+        r.stats.openalex_usd = 0.01;
+        let shown = shape(&r, None);
+        let out = tool_simple(simple_json("abc-1", &shown));
+        let sc = &out["structuredContent"];
+        for k in [
+            "request_id",
+            "status",
+            "outcome",
+            "cost_usd",
+            "elapsed_seconds",
+            "text",
+        ] {
+            assert!(sc.get(k).is_some(), "{k} missing: {sc}");
+        }
+        assert_eq!(sc["cost_usd"], json!(0.0189));
+        assert_eq!(sc["outcome"], "partial");
+        let text = sc["text"].as_str().unwrap();
+        assert_eq!(out["content"][0]["text"].as_str().unwrap(), text);
+        assert!(text.contains("https://ceesg.gal/"), "{text}");
+        assert!(
+            text.contains("(outcome partial · 34 s · $0.0189)"),
+            "{text}"
+        );
+        assert!(text.contains("follow_up_of"), "{text}");
+        // An unpriced slot that ran: no cost, and the footer says nothing false.
+        r.stats.llm_requests = 2;
+        let sc = simple_json("abc-1", &shape(&r, None));
+        assert!(sc["cost_usd"].is_null());
+        assert!(
+            sc["text"]
+                .as_str()
+                .unwrap()
+                .contains("(outcome partial · 34 s)")
+        );
     }
 
     /// A list returns what was asked for, 50 when nothing was, all on 0.
