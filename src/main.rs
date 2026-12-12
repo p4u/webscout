@@ -1193,6 +1193,8 @@ mod main_tests {
             quarantined_sources: Vec::new(),
             notes: Vec::new(),
             stats: Default::default(),
+            follow_up: None,
+            run_date: None,
         };
         report.stats.jev_cost_usd = 0.0037;
         report.stats.llm_requests = 3;
@@ -1217,6 +1219,8 @@ mod main_tests {
             quarantined_sources: Vec::new(),
             notes: Vec::new(),
             stats: Default::default(),
+            follow_up: None,
+            run_date: None,
         };
         report.stats.llm_requests = 3;
         let s = run_summary(&report);

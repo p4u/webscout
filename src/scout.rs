@@ -4661,6 +4661,8 @@ impl Scout {
             quarantined_sources: Vec::new(),
             notes: Vec::new(),
             stats: Stats::default(),
+            follow_up: None,
+            run_date: Some(self.today.clone()),
         };
 
         let mut mission = mission;

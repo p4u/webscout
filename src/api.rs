@@ -189,9 +189,8 @@ static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Format a run id from a timestamp and a sequence number.
 ///
-/// Hex of the nanosecond clock plus a counter. A UUID crate would add a dependency
-/// to produce a string that is no more unique for this purpose: ids are process
-/// local, live for at most twenty runs, and never leave this server.
+/// Hex of the nanosecond clock plus a counter. Ids are durable handles: reports
+/// are kept on disk under them, and follow-ups and `?run=` links name them.
 fn format_run_id(nanos: u128, seq: u64) -> String {
     format!("{nanos:x}-{seq:x}")
 }
@@ -1093,13 +1092,16 @@ fn safe_run_id(id: &str) -> Option<&str> {
 
 /// Write one report's JSON to `dir`, then prune the oldest files beyond
 /// `MAX_PERSISTED_REPORTS`. Failures only warn: a lost copy must not fail
-/// the run that produced it.
+/// the run that produced it. Written via a temporary file and a rename, so a
+/// thread walk never reads half a report.
 fn persist_report(dir: &std::path::Path, id: &str, json: &str) {
     let Some(id) = safe_run_id(id) else {
         return;
     };
+    let tmp = dir.join(format!("{id}.json.tmp"));
     if let Err(e) = std::fs::create_dir_all(dir)
-        .and_then(|_| std::fs::write(dir.join(format!("{id}.json")), json))
+        .and_then(|_| std::fs::write(&tmp, json))
+        .and_then(|_| std::fs::rename(&tmp, dir.join(format!("{id}.json"))))
     {
         tracing::warn!(error = %e, dir = %dir.display(), "could not keep the report on disk");
         return;
@@ -1270,6 +1272,26 @@ impl AppState {
         if let Ok(mut store) = self.runs.lock() {
             store.insert(CompletedRun { id, formats });
         }
+    }
+
+    /// A finished run's report, from memory or else from disk, without
+    /// rendering anything: what a thread walk reads, one hop at a time.
+    pub(crate) fn load_report(&self, id: &str) -> Option<ScoutReport> {
+        let id = safe_run_id(id)?;
+        let stored = self
+            .runs
+            .lock()
+            .ok()
+            .and_then(|s| s.get(id))
+            .and_then(|r| r.formats.get("json").cloned());
+        let text = match stored {
+            Some(json) => json,
+            None => {
+                let dir = self.reports_dir.as_ref()?;
+                std::fs::read_to_string(dir.join(format!("{id}.json"))).ok()?
+            }
+        };
+        serde_json::from_str(&text).ok()
     }
 
     /// A finished run from the reports directory, re-rendered in every
@@ -1712,13 +1734,12 @@ async fn search(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
                     ));
                     st.pending
                         .push_back(result_line(&report, st.format, &content));
-                    // Sync lock, sync body: never held across an await.
-                    if let Ok(mut store) = st.store.runs.lock() {
-                        store.insert(CompletedRun {
-                            id: st.run_id.clone(),
-                            formats,
-                        });
-                    }
+                    // Kept like an MCP run, so a follow-up or a `?run=` link
+                    // still finds it after a restart. File I/O, so off the
+                    // stream's poll path; done before the result line is sent.
+                    let store = st.store.clone();
+                    let id = st.run_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || store.store_run(id, formats)).await;
                     tracing::info!(run_id = %st.run_id, outcome = report.outcome.as_str(), "api run finished");
                     let rec = std::mem::take(&mut st.record).finished(&report);
                     st.store.stats.append(rec);
@@ -3386,6 +3407,49 @@ mod tests {
         );
     }
 
+    /// A minimal finished report, for the run-store tests.
+    fn report(query: &str) -> ScoutReport {
+        ScoutReport {
+            query: query.into(),
+            mission: Default::default(),
+            outcome: crate::types::Outcome::Complete,
+            records: vec![],
+            answer: Some(format!("the answer to {query}")),
+            evidence: vec![],
+            sources: vec![],
+            quarantined_sources: vec![],
+            notes: vec![],
+            stats: Default::default(),
+            follow_up: None,
+            run_date: Some("2026-12-12".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn load_report_reads_the_memory_store_then_the_disk() {
+        let dir = std::env::temp_dir().join(format!("ws-load-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let unwrap = |a: Arc<AppState>| Arc::try_unwrap(a).ok().expect("sole owner");
+        let state = unwrap(test_state()).with_data_dir(Some(dir.clone()));
+        state.store_run("abc123-1".into(), render_all(&report("q1")));
+        assert_eq!(state.load_report("abc123-1").unwrap().query, "q1");
+        // The write goes through a temporary file that is renamed away.
+        assert!(dir.join("reports/abc123-1.json").exists());
+        assert!(!dir.join("reports/abc123-1.json.tmp").exists());
+
+        // A fresh process reads the file; a bad or unknown id reads nothing.
+        let fresh = unwrap(test_state()).with_data_dir(Some(dir.clone()));
+        assert_eq!(fresh.load_report("abc123-1").unwrap().query, "q1");
+        assert!(fresh.load_report("../reports/abc123-1").is_none());
+        assert!(fresh.load_report("nope-0").is_none());
+
+        // Without a data directory the memory store alone serves it.
+        let mem = test_state();
+        mem.store_run("abc123-2".into(), render_all(&report("q2")));
+        assert_eq!(mem.load_report("abc123-2").unwrap().query, "q2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn a_persisted_report_survives_the_in_memory_store() {
         let dir = std::env::temp_dir().join(format!("ws-reports-{}", std::process::id()));
@@ -3403,6 +3467,8 @@ mod tests {
             quarantined_sources: vec![],
             notes: vec![],
             stats: Default::default(),
+            follow_up: None,
+            run_date: None,
         };
         state.store_run("abc123-0".into(), render_all(&report));
         assert!(dir.join("reports/abc123-0.json").exists());

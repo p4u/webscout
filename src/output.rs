@@ -496,6 +496,8 @@ mod tests {
             quarantined_sources: vec![],
             notes: vec![],
             stats: Stats::default(),
+            follow_up: None,
+            run_date: None,
         }
     }
 
