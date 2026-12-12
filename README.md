@@ -45,6 +45,8 @@ docker run --rm -p 8080:8080 \
 | `WEBSCOUT_MCP_MAX_RUNNING` | no | MCP searches allowed at once (default 4) |
 | `PARALLEL_API_KEY` | recommended | enables the Parallel Search API lane; without it only DuckDuckGo searches, which currently serves bot checks |
 | `WEBSCOUT_PARALLEL_MODE` | no | Parallel search mode, `fast` by default (about $1 per 1k requests, ~0.7 s, handles Spanish); `turbo` is English/Japanese only; `basic`/`advanced` cost 5x |
+| `WEBSCOUT_ACADEMIC` | no | academic mode: `auto` (default: Jev decides per request), `on`, `off` (the rollback); a request's own `academic` option wins |
+| `OPENALEX_API_KEY` | no | OpenAlex key: its own $1/day search budget instead of the $0.10/day the server's IP shares with everyone on it |
 | `PORT` | no | listening port (default 8080; platforms set it) |
 
 `/api/health` stays open for health checks.
@@ -1291,6 +1293,65 @@ the request asked for (50 if it named no number), complete ones first; `limit: 0
 returns all. A 342-row harvest rendered whole was 52,789 characters, past Claude
 Code's tool-output limit. Exports via `format` are never cut.
 
+## Academic mode
+
+For questions about the research literature: a paper's result, a list of papers for
+a state of the art, whether a concept is known. Option `academic` (`auto`, `on`,
+`off`; CLI `--academic`, env `WEBSCOUT_ACADEMIC`). Under `auto`, Jev decides from the
+request (one noul in the parse audit, at 0.7; a failed ask is off); the classifier
+never does. Design: `docs/specs/2026-12-12-academic-mode-design.md`.
+
+**Where it searches.** One planner call proposes publisher and journal domains, a
+publication-date floor and an OpenAlex keyword query; Jev admits each domain (a failed
+ask admits none), confirms the date against today's date, and picks the query among
+code-built candidates. On an answer run the Parallel lane is restricted to the admitted
+domains plus a fixed core list (arXiv, PubMed, PMC, ACL Anthology, NeurIPS, NEJM, ACM,
+IEEE and 22 more), with `after_date` only when confirmed. If Parallel refuses the
+policy, the batch is re-sent with the core list, then without one. Under `auto`, a
+first round that keeps nothing drops the policy and says so. DuckDuckGo has no source
+policy: without a Parallel key the run searches the open web and notes it. OpenAlex
+discovery runs beside the web search (not as a lane) and its works join the hits
+before triage; hits are canonicalised (arXiv to `arxiv.org/pdf/<id>`) and collapsed to
+one per paper.
+
+**Reading papers.** A page that is a paper (an arXiv, PubMed, PMC or DOI id in its url,
+a PDF, or a work found this run) is read in order up to 20 chunks
+(`academic_max_chunks_per_page`) instead of the answer cap's 7, because a results table
+sits past the first six. A paper whose page yields nothing contributes Parallel's
+excerpts (4,000 characters, `ACADEMIC_EXCERPT_CHARS`), else its OpenAlex abstract,
+each screened like any chunk and labelled "excerpts only" / "abstract only".
+
+**Metadata.** Each source is matched to a work by the id in its url (bound by title on
+lists) or by an exact normalised title; a DOI found only in page text is never used.
+Title, authors and venue are injection-screened before any prompt or Jev question sees
+them. A source is labelled a preprint only when OpenAlex has no published version; a
+published paper read on arXiv is a "preprint copy of a paper published in …".
+Retraction status is three-valued: retracted when OpenAlex or Crossref's
+`updated-by` says so, clear when one answered, unknown when neither did. A retracted
+source stays in the evidence, labelled, and a claim citing only retracted sources is
+marked `[unsupported]`; an answer citing a paper of unknown status is at most
+`partial`. Lookups by id are free; OpenAlex searches are billed ($0.001 each) and
+capped per run (4 per answer, 20 per list); a 429 stops OpenAlex for the run.
+
+**Paper lists.** When Jev says each requested item is a publication, the fields become
+`title, authors, year, venue, link, citations, preprint` plus anything else asked, and
+those seven come from OpenAlex, never from web enrichment. OpenAlex works become
+candidate records with the mission's constraints checked per work on its record (the
+year bound on the resolved year); page records are resolved by link or exact title;
+two records of one work merge. Retracted papers are left out unless the request asks
+for them; unresolved rows say "not found in OpenAlex" and never count. Complete rows
+come first, then by citations.
+
+**Concept questions.** A quoted phrase in the request is measured: how many OpenAlex
+works contain it, and how many pages read. The count is one screened evidence passage;
+zero is a resolved negative, and the writer may not define a term nobody uses.
+
+**Output.** `papers` (per source url) in the JSON report; `paper` and `origin` on each
+source in the API result and MCP `full`; markdown and terminal source lines end in
+"· year · venue · label". Stats: `academic`, `papers_resolved`, `papers_unresolved`,
+`papers_mismatched`, `retracted_excluded`, `retraction_unchecked`,
+`abstract_only_sources`, `openalex_searches`, `openalex_usd`, `openalex_throttled`.
+
 ## Follow-up questions
 
 Any finished run, answer or list, can be followed up: "Who is ANFAC's director
@@ -1561,6 +1622,7 @@ src/browser.rs     obscura subprocess batches, plain-HTTP pre-filter, link extra
 src/search_cache.rs  on-disk cache for search-lane responses; SHA-256 keyed, 6h TTL
 src/candidates.rs  regex candidate extraction and normalization for email, URL, phone
 src/scout.rs       the loop: plan, triage, screen, extract, verify, enrich, replan
+src/scholar.rs     academic mode: OpenAlex, Crossref and arXiv clients, paper ids, labels, retraction
 src/thread.rs      follow-ups: thread walk, carried passages, earlier list as passages
 src/output.rs      five renderers; per-field provenance columns in CSV
 src/api.rs         the --api HTTP server: options catalogue, NDJSON search stream, downloads
