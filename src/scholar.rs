@@ -388,8 +388,6 @@ pub struct Work {
 pub struct WorkIds {
     #[serde(default)]
     pub pmid: Option<String>,
-    #[serde(default)]
-    pub pmcid: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -988,6 +986,9 @@ pub struct Scholar {
     screened: Mutex<HashMap<String, bool>>,
     /// Crossref verdict per DOI; `None` when the call failed.
     crossref: Mutex<HashMap<String, Option<bool>>>,
+    /// Discovery works by the url their hit points at, resolved without a
+    /// second lookup.
+    discovered: Mutex<HashMap<String, Work>>,
 }
 
 /// The key a metadata screen verdict is kept under.
@@ -1013,7 +1014,42 @@ impl Scholar {
             metas: Mutex::new(HashMap::new()),
             screened: Mutex::new(HashMap::new()),
             crossref: Mutex::new(HashMap::new()),
+            discovered: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Keep a discovery work under the url its hit points at.
+    pub fn discovered(&self, url: &str, w: &Work) {
+        if let Ok(mut d) = self.discovered.lock() {
+            d.insert(url.to_string(), w.clone());
+        }
+    }
+
+    /// A url this run already holds metadata for, or found by discovery.
+    pub fn known(&self, url: &str) -> bool {
+        self.cached(url).is_some()
+            || self
+                .discovered
+                .lock()
+                .map(|d| d.contains_key(url))
+                .unwrap_or(false)
+    }
+
+    /// The abstract of the work at `url`: discovered, cached, or by a free
+    /// lookup when the url carries a paper id. Never a billed search.
+    pub async fn abstract_for(&self, url: &str) -> Option<String> {
+        let found = self
+            .discovered
+            .lock()
+            .ok()
+            .and_then(|d| d.get(url).map(Work::abstract_text));
+        let text = match found {
+            Some(a) => a,
+            None if ids_from_url(url).any() => self.resolve(url, "").await?.abstract_text,
+            None => self.cached(url)?.abstract_text,
+        };
+        let text = clean_meta_text(&text, 6_000);
+        (!text.is_empty()).then_some(text)
     }
 
     fn openalex_url(&self, path: &str, params: &[(&str, String)]) -> String {
@@ -1217,7 +1253,14 @@ impl Scholar {
         }
         let ids = ids_from_url(url);
         let mut found: Option<(PaperMeta, Option<bool>)> = None;
-        if let Some(a) = &ids.arxiv {
+        let disc = self
+            .discovered
+            .lock()
+            .ok()
+            .and_then(|d| d.get(url).cloned());
+        if let Some(w) = disc {
+            found = Some((work_meta(&w), w.is_retracted));
+        } else if let Some(a) = &ids.arxiv {
             if let Some(m) = self.cached(&format!("arxiv:{a}")) {
                 return Some(self.keep(url, m));
             }

@@ -779,13 +779,17 @@ impl Tunables {
 }
 
 impl Tunables {
-    /// Chunk cap for this mission.
+    /// Chunk cap for this mission and page.
     ///
     /// A harvest and an answer want opposite things from a long page, so they get
-    /// different caps rather than a compromise that serves neither.
-    pub fn chunk_cap(&self, harvest: bool) -> usize {
-        if harvest {
+    /// different caps rather than a compromise that serves neither. A paper on an
+    /// academic answer run is read further: its results sit past the answer cap.
+    pub fn chunk_cap(&self, mission: &crate::types::Mission, paper: bool) -> usize {
+        if mission.is_harvest() {
             self.harvest_max_chunks_per_page
+        } else if mission.academic && paper {
+            self.max_chunks_per_page
+                .max(self.academic_max_chunks_per_page)
         } else {
             self.max_chunks_per_page
         }
