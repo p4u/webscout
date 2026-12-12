@@ -527,12 +527,20 @@ fn option_schema(spec: &OptionSpec) -> Value {
         OptionType::Number => json!({"type": "number", "minimum": spec.min, "maximum": spec.max}),
         OptionType::Boolean => json!({"type": "boolean"}),
         OptionType::Enum => json!({"type": "string", "enum": spec.values}),
+        OptionType::String if LIST_OPTIONS.contains(&spec.name) => json!({
+            "type": ["string", "array"],
+            "items": {"type": "string"},
+        }),
         OptionType::String => json!({"type": "string"}),
     };
     s["description"] = json!(description);
     s["default"] = spec.default.clone();
     s
 }
+
+/// String options that also take an array of strings (joined before the
+/// catalogue validates them).
+const LIST_OPTIONS: [&str; 1] = ["fields"];
 
 /// The options a person would set, lifted to top-level tool arguments. The
 /// rest of the catalogue goes through `options`; `format` is chosen when the
@@ -805,6 +813,19 @@ async fn search(app: &Arc<AppState>, args: &Map<String, Value>) -> Value {
 }
 
 /// Validate a start request and spawn its run. `Err` is the tool error to return.
+/// An array for a `LIST_OPTIONS` option becomes the comma-separated string
+/// the catalogue takes; anything else is left for it to reject.
+fn join_list_options(options: &mut Map<String, Value>) {
+    for name in LIST_OPTIONS {
+        if let Some(Value::Array(items)) = options.get(name)
+            && items.iter().all(Value::is_string)
+        {
+            let joined: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            options.insert(name.into(), json!(joined.join(",")));
+        }
+    }
+}
+
 fn launch(app: &Arc<AppState>, args: &Map<String, Value>) -> Result<Arc<Job>, Value> {
     let query = args
         .get("query")
@@ -839,6 +860,7 @@ fn launch(app: &Arc<AppState>, args: &Map<String, Value>) -> Result<Arc<Job>, Va
     {
         options.insert("max_rounds".into(), json!(n));
     }
+    join_list_options(&mut options);
     let opts = match RunOptions::from_map(&options) {
         Ok(o) => o,
         Err(msg) => {
@@ -1708,6 +1730,24 @@ mod tests {
                 .unwrap()
                 .contains("(outcome partial · 34 s)")
         );
+    }
+
+    #[test]
+    fn fields_take_a_string_or_an_array() {
+        let spec = catalogue()
+            .into_iter()
+            .flat_map(|g| g.options)
+            .find(|o| o.name == "fields")
+            .unwrap();
+        let s = option_schema(&spec);
+        assert_eq!(s["type"], json!(["string", "array"]));
+        assert_eq!(s["items"]["type"], "string");
+        let mut o = Map::new();
+        o.insert("fields".into(), json!(["official_website", "email"]));
+        join_list_options(&mut o);
+        assert_eq!(o["fields"], "official_website,email");
+        let opts = RunOptions::from_map(&o).unwrap();
+        assert_eq!(opts.fields.unwrap(), ["official_website", "email"]);
     }
 
     /// A list returns what was asked for, 50 when nothing was, all on 0.

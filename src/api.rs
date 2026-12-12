@@ -505,6 +505,11 @@ pub fn catalogue() -> Vec<OptionGroup> {
                         "How the result is shown and downloaded. Formatted text suits most people; CSV opens in a spreadsheet and is meant for lists.",
                     )
                 },
+                string_opt(
+                    "fields",
+                    "Field names",
+                    "Optional, comma-separated snake_case names (at most 20) the result's fields must use, in this order, for example \"official_website,general_contact_email\". Use it when a program reads the fields by name; leave empty to let the search name them.",
+                ),
                 OptionSpec {
                     value_labels: Some(vec!["Automatic", "On", "Off"]),
                     ..enum_opt(
@@ -791,6 +796,9 @@ pub struct RunOptions {
     pub planner_thinking_control: Option<ThinkingControl>,
     /// `None` means "whatever the server was started with" (`--academic`).
     pub academic: Option<AcademicMode>,
+    /// Field names the caller fixed (`fields`); `None` lets the classifier
+    /// name them.
+    pub fields: Option<Vec<String>>,
 }
 
 impl Default for RunOptions {
@@ -810,6 +818,7 @@ impl Default for RunOptions {
             thinking_control: None,
             planner_thinking_control: None,
             academic: None,
+            fields: None,
         }
     }
 }
@@ -901,6 +910,46 @@ fn parse_engines(s: &str) -> Option<SearchEngines> {
 
 fn parse_academic(s: &str) -> Option<AcademicMode> {
     <AcademicMode as clap::ValueEnum>::from_str(s, false).ok()
+}
+
+/// Most field names `fields` may fix.
+pub const MAX_PINNED_FIELDS: usize = 20;
+
+/// `fields`: comma-separated snake_case names, at most `MAX_PINNED_FIELDS`;
+/// empty means none.
+pub(crate) fn parse_field_list(s: &str) -> Result<Option<Vec<String>>, String> {
+    let names: Vec<String> = s
+        .split(',')
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    if names.len() > MAX_PINNED_FIELDS {
+        return Err(format!(
+            "option \"fields\" takes at most {MAX_PINNED_FIELDS} names; got {}",
+            names.len()
+        ));
+    }
+    let ok = |n: &str| {
+        let mut c = n.chars();
+        n.len() <= 64
+            && c.next().is_some_and(|f| f.is_ascii_lowercase())
+            && c.all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || x == '_')
+    };
+    if let Some(bad) = names.iter().find(|n| !ok(n)) {
+        return Err(format!(
+            "option \"fields\" takes snake_case names (a-z, 0-9, _; starting with a letter); got \"{bad}\""
+        ));
+    }
+    let mut seen = Vec::new();
+    for n in names {
+        if !seen.contains(&n) {
+            seen.push(n);
+        }
+    }
+    Ok(Some(seen))
 }
 
 fn parse_format(s: &str) -> Option<Format> {
@@ -1035,6 +1084,7 @@ impl RunOptions {
                     let s = want_string(spec, v)?;
                     out.extract_model = Some(s).filter(|s| !s.trim().is_empty());
                 }
+                "fields" => out.fields = parse_field_list(&want_string(spec, v)?)?,
                 // Unreachable: the unknown-name sweep above already rejected
                 // anything not in the catalogue. Kept as an error rather than a
                 // no-op so that adding a catalogue entry without wiring it here
@@ -1517,6 +1567,7 @@ impl AppState {
             // The HTTP API does not expose pinned URLs yet; an empty list keeps
             // every request on the search-driven path exactly as before.
             seed_urls: Vec::new(),
+            pinned_fields: opts.fields.clone(),
             seen_lines: Default::default(),
             thread: None,
             scholar,
@@ -3702,6 +3753,35 @@ mod tests {
         });
         let v = result_json(&r, Format::Json, "", "id-1");
         assert_eq!(v["answer_fields"][0]["status"], "not_found");
+    }
+
+    #[test]
+    fn the_fields_option_takes_snake_case_names() {
+        let opts = |v: Value| {
+            let mut m = Map::new();
+            m.insert("fields".into(), v);
+            RunOptions::from_map(&m)
+        };
+        let o = opts(json!(
+            " official_website, general_contact_email ,email,email"
+        ))
+        .unwrap();
+        assert_eq!(
+            o.fields.unwrap(),
+            ["official_website", "general_contact_email", "email"]
+        );
+        assert_eq!(opts(json!("")).unwrap().fields, None);
+        assert!(opts(json!("Website")).unwrap_err().contains("snake_case"));
+        assert!(opts(json!("1st")).is_err());
+        assert!(opts(json!("a-b")).is_err());
+        assert!(opts(json!("x".repeat(65))).is_err());
+        let many: Vec<String> = (0..21).map(|i| format!("f{i}")).collect();
+        assert!(
+            opts(json!(many.join(",")))
+                .unwrap_err()
+                .contains("at most 20")
+        );
+        assert!(opts(json!(["a"])).is_err(), "the HTTP API takes a string");
     }
 
     #[tokio::test]

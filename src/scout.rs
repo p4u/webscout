@@ -3628,6 +3628,45 @@ struct AnswerVerdict {
     conflict: f64,
 }
 
+/// Told to the classifier when the caller fixed the field names.
+fn pinned_fields_note(pinned: Option<&[String]>) -> String {
+    match pinned {
+        Some(p) if !p.is_empty() => format!(
+            "\nFIELDS (fixed by the caller; use exactly these names, in this order): {}",
+            p.join(", ")
+        ),
+        _ => String::new(),
+    }
+}
+
+/// The caller's field names in place of the classifier's. A harvest keeps
+/// `name` first when none identifies an item, then any parsed field a
+/// constraint is about (`election_year`): it decides whether a row qualifies.
+fn pin_fields(
+    kind: MissionKind,
+    parsed: &[String],
+    constraints: &[String],
+    pinned: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = pinned.to_vec();
+    if kind != MissionKind::Harvest {
+        return out;
+    }
+    if Mission::needs_identity_field(&out) {
+        out.insert(0, "name".to_string());
+    }
+    for f in parsed {
+        let serves = constraints.iter().any(|c| {
+            let c = c.to_lowercase();
+            f.split('_').any(|t| t.len() >= 4 && c.contains(t))
+        });
+        if serves && !out.contains(f) && !Mission::is_entity_name(f) {
+            out.push(f.clone());
+        }
+    }
+    out
+}
+
 /// The `unverified` fields' names, as words.
 fn unverified_fields(fields: &[AnswerField]) -> Vec<String> {
     fields
@@ -6780,6 +6819,9 @@ pub struct Scout {
     /// Academic mode's OpenAlex/Crossref/arXiv clients, budget and metadata
     /// cache; called on academic runs only.
     pub scholar: crate::scholar::Scholar,
+    /// Field names the caller fixed (option `fields`), replacing the
+    /// classifier's; `None` lets the classifier name them.
+    pub pinned_fields: Option<Vec<String>>,
 }
 
 impl Scout {
@@ -6809,6 +6851,10 @@ impl Scout {
 
     /// Make this run a follow-up of the thread `ctx` was built from.
     pub fn with_thread(mut self, ctx: Option<crate::thread::ThreadContext>) -> Self {
+        // A follow-up keeps the conversation's field names unless it sets its own.
+        if self.pinned_fields.is_none() {
+            self.pinned_fields = ctx.as_ref().and_then(|c| c.pinned_fields.clone());
+        }
         self.thread = ctx;
         self
     }
@@ -7566,7 +7612,8 @@ impl Scout {
              \"how many seasons of X are out and when is the next one\" → true; \
              \"who is the current CEO of X\" → true; \"latest version of X\" → \
              true; \"what year was X founded\" → false; \"how does TLS work\" → \
-             false."
+             false.{}",
+            pinned_fields_note(self.pinned_fields.as_deref())
         );
 
         let parsed: Parsed = self
@@ -7664,6 +7711,7 @@ impl Scout {
             importance_constraints: Vec::new(),
             ranked_by_importance: false,
             term_question: false,
+            pinned_fields: Vec::new(),
         };
 
         // Jev audits the parse rather than trusting it, and decides academic
@@ -7832,6 +7880,17 @@ impl Scout {
             }
         }
 
+        // After the audit: its yes-criterion is "fields match the request",
+        // and names the caller chose need not appear in the request.
+        if let Some(pinned) = &self.pinned_fields {
+            mission.fields =
+                pin_fields(mission.kind, &mission.fields, &mission.constraints, pinned);
+            mission.entity_field = Mission::stored_entity_field(
+                mission.kind,
+                &Mission::pick_entity_field(&mission.fields),
+            );
+            mission.pinned_fields = pinned.clone();
+        }
         Ok(mission)
     }
 
@@ -8046,7 +8105,8 @@ impl Scout {
              for, in snake_case. A request for a plain list of things means fields \
              = [\"name\"] and nothing else — never add attributes the request does \
              not mention.\n\n\
-             REQUEST: {query}"
+             REQUEST: {query}{}",
+            pinned_fields_note(self.pinned_fields.as_deref())
         );
 
         let parsed: Parsed = self.planner.structured(prompt, schema).await.ok()?;
@@ -8107,6 +8167,7 @@ impl Scout {
             importance_constraints: Vec::new(),
             ranked_by_importance: false,
             term_question: false,
+            pinned_fields: Vec::new(),
         };
         let new_mission = carried_from_first_parse(new_mission, prev);
         let a = self
@@ -22759,6 +22820,42 @@ mod tests {
             support: None,
         }];
         assert_eq!(unverified_fields(&fields), ["next election"]);
+    }
+
+    #[test]
+    fn pinned_fields_replace_the_classifiers_names() {
+        let pinned: Vec<String> = ["official_website", "general_contact_email"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let parsed: Vec<String> = ["website", "contact_email"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            pin_fields(MissionKind::Answer, &parsed, &[], &pinned),
+            pinned
+        );
+        // A list keeps an identity field first and the field a criterion needs last.
+        let parsed: Vec<String> = ["name", "website", "election_year"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let c = vec!["will hold elections to their Junta de Govern in 2027".to_string()];
+        assert_eq!(
+            pin_fields(MissionKind::Harvest, &parsed, &c, &pinned),
+            [
+                "name",
+                "official_website",
+                "general_contact_email",
+                "election_year"
+            ]
+        );
+        assert!(pinned_fields_note(Some(&pinned)).contains(
+            "FIELDS (fixed by the caller; use exactly these names, in this order): \
+             official_website, general_contact_email"
+        ));
+        assert_eq!(pinned_fields_note(None), "");
     }
 
     /// A profile's first field is a judged part unless it names the subject.

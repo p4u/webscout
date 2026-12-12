@@ -65,6 +65,8 @@ pub struct ThreadContext {
     /// Some carried passage came from a run that recorded no date.
     pub undated: bool,
     pub list: Option<ListInfo>,
+    /// The parent run's caller-fixed field names (option `fields`).
+    pub pinned_fields: Option<Vec<String>>,
 }
 
 /// Why a run cannot be followed up.
@@ -151,6 +153,11 @@ impl ThreadContext {
                 .map(|(id, _)| id.clone())
                 .unwrap_or_default(),
             turns: recent.iter().rev().map(|(_, r)| turn_of(r)).collect(),
+            pinned_fields: walk
+                .runs
+                .first()
+                .map(|(_, r)| r.mission.pinned_fields.clone())
+                .filter(|p| !p.is_empty()),
             ..Default::default()
         };
 
@@ -606,6 +613,21 @@ mod tests {
         assert!(
             all[0].ends_with("source: https://register.example/Colegio Oficial número 1 de Aragón")
         );
+    }
+
+    #[test]
+    fn a_follow_up_inherits_the_parents_pinned_fields() {
+        let mut parent = answer_run("CEESG profile", Some("1. x [1]."), vec![]);
+        parent.mission.pinned_fields = vec!["official_website".into(), "email".into()];
+        let load = store(vec![("p1", parent)]);
+        let ctx = ThreadContext::from_walk(&parent_walk("p1", &load).unwrap());
+        assert_eq!(
+            ctx.pinned_fields.as_deref(),
+            Some(&["official_website".to_string(), "email".to_string()][..])
+        );
+        let load = store(vec![("p2", answer_run("q", Some("a [1]."), vec![]))]);
+        let ctx = ThreadContext::from_walk(&parent_walk("p2", &load).unwrap());
+        assert_eq!(ctx.pinned_fields, None);
     }
 
     #[test]

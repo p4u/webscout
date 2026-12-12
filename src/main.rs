@@ -388,6 +388,11 @@ struct Cli {
     #[arg(long)]
     no_plan: bool,
 
+    /// Fix the result's field names: comma-separated snake_case names (at
+    /// most 20), the same as the API's `fields` option.
+    #[arg(long, value_name = "a,b,c")]
+    fields: Option<String>,
+
     /// Turn off automatic steering.
     ///
     /// By default the model reviews each round and decides whether to keep going,
@@ -740,6 +745,10 @@ async fn run(cli: Cli) -> Result<i32> {
         // the progress channel would.
         progress: None,
         seed_urls,
+        pinned_fields: match cli.fields.as_deref() {
+            Some(list) => api::parse_field_list(list).map_err(anyhow::Error::msg)?,
+            None => None,
+        },
         seen_lines: Default::default(),
         thread: None,
         scholar,

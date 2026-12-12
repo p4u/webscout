@@ -233,6 +233,10 @@ pub struct Mission {
     /// audit): only then does an academic answer run the term check.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub term_question: bool,
+    /// The field names the caller fixed (option `fields`); a follow-up
+    /// inherits them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_fields: Vec<String>,
 }
 
 impl Mission {
