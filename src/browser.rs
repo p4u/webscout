@@ -821,12 +821,17 @@ impl Parallel {
             // refused is the academic request and not its policy.
             let body_policy = if step.restricts() { Some(&step) } else { None };
             let again = self.search_batch(&rejected, limit, body_policy).await;
+            let accepted = any_accepted(again.iter().map(|r| r.3.as_ref()));
             for r in again {
                 if let Some(slot) = results.iter_mut().find(|s| s.1 == r.1) {
                     *slot = r;
                 }
             }
-            degraded = Some(step);
+            // Refused again: the query, not the policy, is the problem, so the
+            // policy stays for later batches.
+            if accepted {
+                degraded = Some(step);
+            }
         }
         let failed = results.iter().filter(|r| r.3.is_some()).count();
         if let Some(first) = results.iter().find_map(|r| r.3.as_ref()) {
@@ -909,6 +914,11 @@ impl Parallel {
 struct ParallelError {
     rejected: bool,
     message: String,
+}
+
+/// Did at least one re-sent query come back without a 4xx refusal?
+fn any_accepted<'a>(errors: impl IntoIterator<Item = Option<&'a ParallelError>>) -> bool {
+    errors.into_iter().any(|e| !e.is_some_and(|e| e.rejected))
 }
 
 impl ParallelError {
@@ -3136,6 +3146,17 @@ mod tests {
         assert!(SourcePolicy::default().degrade_steps().is_empty());
         // The last step's body is the open-web one.
         assert_eq!(parallel_body("q", "fast", 8, None)["max_chars_total"], 4800);
+        // A step is adopted only when a re-sent query was accepted: refused
+        // again, the query was the problem and the policy stays.
+        let refused = ParallelError {
+            rejected: true,
+            message: "422".into(),
+        };
+        let failed = ParallelError::other("timeout".into());
+        assert!(!any_accepted([Some(&refused), Some(&refused)]));
+        assert!(any_accepted([Some(&refused), None]));
+        assert!(any_accepted([Some(&failed)]));
+        assert!(!any_accepted(std::iter::empty::<Option<&ParallelError>>()));
     }
 
     #[test]
