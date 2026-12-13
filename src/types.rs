@@ -213,6 +213,12 @@ pub struct Mission {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub importance_constraints: Vec<bool>,
 
+    /// Paper lists, per constraint (Jev or a year in its text): it limits
+    /// papers by venue, date, document type or status, so it is checked per
+    /// work and kept out of the search query, even when the topic repeats it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bibliographic_constraints: Vec<bool>,
+
     /// Paper lists (Jev): the request wants the most important papers, so
     /// citations weigh more in the order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -479,6 +485,10 @@ pub struct PaperMeta {
     /// the work's (an NBER paper OpenAlex merged with its journal article).
     #[serde(skip)]
     pub list_link: Option<String>,
+    /// Paper lists: every journal or proceedings name OpenAlex records for
+    /// the work, so a venue criterion is judged on all of them.
+    #[serde(skip)]
+    pub venues: Vec<String>,
     /// Neither OpenAlex nor Crossref holds the url's DOI: no registered
     /// paper, so no retraction status applies.
     #[serde(skip)]

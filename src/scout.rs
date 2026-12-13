@@ -5430,6 +5430,57 @@ fn importance_constraint_question(j: usize) -> Value {
     )
 }
 
+/// Does constraint `j` limit papers by a bibliographic property? Round 4
+/// (2026-12-13): L2's venue and L2x's venue and years sat in the topic, were
+/// read as "subject", and every row was marked as meeting them.
+fn bibliographic_constraint_question(j: usize) -> Value {
+    noul(
+        &format!(
+            "Does `constraints.c{j}` limit the papers by where they were published (a named \
+             journal, conference or kind of venue), when (a year, date or range), what kind of \
+             document each one is (a trial, review, catalog paper, preprint or peer-reviewed \
+             article) or their status (retracted, published)?"
+        ),
+        "It names a venue, a date, a document type or a status, which a paper's record or \
+         abstract can show it meets or fails.",
+        "It only says what the papers are about.",
+    )
+}
+
+/// A year in a constraint's text makes it a date limit whatever Jev reads.
+fn names_year(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_digit())
+        .filter_map(|t| t.parse::<u32>().ok().filter(|_| t.len() == 4))
+        .any(|y| (1900..=2100).contains(&y))
+}
+
+/// A venue, date, type or status limit: Jev's noul, or a year in its text.
+fn is_bibliographic_constraint(noul: Option<f64>, constraint: &str) -> bool {
+    names_year(constraint) || noul.is_some_and(|p| p >= PAPER_LIST_FLOOR)
+}
+
+/// A constraint only restates the subject when the topic carries it, Jev
+/// reads it so, and it is no bibliographic limit; an unanswered
+/// bibliographic noul leaves it checked per work.
+fn is_subject_constraint(
+    carried: bool,
+    subject: bool,
+    bibliographic: Option<f64>,
+    constraint: &str,
+) -> bool {
+    carried
+        && subject
+        && bibliographic.is_some()
+        && !is_bibliographic_constraint(bibliographic, constraint)
+}
+
+/// Every venue OpenAlex records for the work: the list's venue column names
+/// one, an arXiv copy can hide the conference (XLNet at NeurIPS).
+fn venues_fact(p: Option<&PaperMeta>) -> Option<String> {
+    let v = &p?.venues;
+    (!v.is_empty()).then(|| format!("all recorded venues={}", v.join(" | ")))
+}
+
 /// Does the request rank by importance (landmark, seminal, key papers)?
 fn importance_request_question() -> Value {
     noul(
@@ -5648,6 +5699,8 @@ struct ScholarlyPlan {
     work_types: Vec<String>,
     /// Paper lists: papers the planner named, each looked up and code-checked.
     named_papers: Vec<NamedPaper>,
+    /// Paper lists: the Jev-confirmed venue sources as an OpenAlex filter.
+    venue_filter: Option<String>,
 }
 
 impl ScholarlyPlan {
@@ -5659,6 +5712,9 @@ impl ScholarlyPlan {
         }
         if !self.work_types.is_empty() {
             f.push(format!("type:{}", self.work_types.join("|")));
+        }
+        if let Some(v) = &self.venue_filter {
+            f.push(v.clone());
         }
         (!f.is_empty()).then(|| f.join(","))
     }
@@ -5686,6 +5742,8 @@ struct PlannerScholarly {
     publication_types: Vec<String>,
     #[serde(default)]
     landmark_papers: Vec<PlannerPaper>,
+    #[serde(default)]
+    venues: Vec<String>,
 }
 
 /// A paper the planner names for a list: looked up by title, never trusted.
@@ -5713,9 +5771,17 @@ const NAMED_PAPERS_MAX: usize = 8;
 /// Code-built OpenAlex keyword candidates: anchors with the topic, the topic
 /// alone, the planner's search anchored. Duplicates and empties dropped.
 fn openalex_candidates(m: &Mission, planner: &str) -> Vec<String> {
-    let topic = m.topic.trim();
-    let anchors = m.anchors.join(" ");
-    let with_anchors = if anchor_present(topic, &m.anchors) {
+    let (topic, anchor_list) = if m.paper_list {
+        (
+            list_search_topic(&m.topic, &m.constraints, &m.bibliographic_constraints),
+            list_query_anchors(&m.anchors, &m.constraints, &m.bibliographic_constraints),
+        )
+    } else {
+        (m.topic.trim().to_string(), m.anchors.clone())
+    };
+    let topic = topic.as_str();
+    let anchors = anchor_list.join(" ");
+    let with_anchors = if anchor_present(topic, &anchor_list) {
         topic.to_string()
     } else {
         format!("{anchors} {topic}")
@@ -5724,7 +5790,7 @@ fn openalex_candidates(m: &Mission, planner: &str) -> Vec<String> {
     for c in [
         with_anchors,
         topic.to_string(),
-        ensure_anchor(planner.trim(), &m.anchors),
+        ensure_anchor(planner.trim(), &anchor_list),
     ] {
         let c = c.split_whitespace().collect::<Vec<_>>().join(" ");
         if !c.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&c)) {
@@ -5732,6 +5798,97 @@ fn openalex_candidates(m: &Mission, planner: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Lowercased with surrounding punctuation trimmed, for phrase matching.
+fn bare_token(t: &str) -> String {
+    t.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+}
+
+/// A list's search topic without its bibliographic limits, which code and Jev
+/// check per work: the index matches every word, and L2's "published at
+/// NeurIPS, ICLR, ACL or NAACL" left 211 of 222 works off topic (round 4).
+fn list_search_topic(topic: &str, constraints: &[String], bibliographic: &[bool]) -> String {
+    const CONNECTORS: &[&str] = &[
+        "in",
+        "or",
+        "and",
+        "to",
+        "between",
+        "since",
+        "after",
+        "before",
+        "from",
+        "published",
+        "at",
+        "on",
+        "during",
+        "the",
+    ];
+    let toks: Vec<&str> = topic.split_whitespace().collect();
+    let bare: Vec<String> = toks.iter().map(|t| bare_token(t)).collect();
+    let mut keep = vec![true; toks.len()];
+    for (c, _) in constraints.iter().zip(bibliographic).filter(|(_, b)| **b) {
+        let phrase: Vec<String> = c.split_whitespace().map(bare_token).collect();
+        if phrase.is_empty() || phrase.len() > toks.len() {
+            continue;
+        }
+        for i in 0..=toks.len() - phrase.len() {
+            if bare[i..i + phrase.len()] == phrase[..] {
+                keep[i..i + phrase.len()]
+                    .iter_mut()
+                    .for_each(|k| *k = false);
+            }
+        }
+    }
+    for (i, t) in toks.iter().enumerate() {
+        if names_year(t) && t.chars().filter(char::is_ascii_digit).count() == 4 {
+            keep[i] = false;
+        }
+    }
+    // A connector left hanging before a removed limit, or at the end, goes too.
+    for i in (0..toks.len()).rev() {
+        let next_gone = i + 1 < toks.len() && !keep[i + 1];
+        let last = (i + 1..toks.len()).all(|k| !keep[k]);
+        if keep[i] && CONNECTORS.contains(&bare[i].as_str()) && (next_gone || last) {
+            keep[i] = false;
+        }
+    }
+    let out: Vec<&str> = toks
+        .iter()
+        .zip(&keep)
+        .filter(|(_, k)| **k)
+        .map(|(t, _)| t.trim_end_matches(','))
+        .collect();
+    if out.is_empty() {
+        topic.trim().to_string()
+    } else {
+        out.join(" ")
+    }
+}
+
+/// A list's query anchors without the venue names its bibliographic limits
+/// carry: "Science" and "Nature" are filters, not subject words (L2x).
+fn list_query_anchors(
+    anchors: &[String],
+    constraints: &[String],
+    bibliographic: &[bool],
+) -> Vec<String> {
+    let limit_words: HashSet<String> = constraints
+        .iter()
+        .zip(bibliographic)
+        .filter(|(_, b)| **b)
+        .flat_map(|(c, _)| c.split_whitespace().map(bare_token))
+        .collect();
+    anchors
+        .iter()
+        .filter(|a| {
+            let words: Vec<String> = a.split_whitespace().map(bare_token).collect();
+            words.is_empty() || !words.iter().all(|w| limit_words.contains(w))
+        })
+        .cloned()
+        .collect()
 }
 
 /// A list's OpenAlex query without the request's framing words: round 2
@@ -5806,7 +5963,11 @@ fn scholarly_plan_prompt(request: &str, today: &str, list: bool) -> String {
          in peer-reviewed journals\" is [\"article\"]); else an empty list.\n\
          - landmark_papers: up to 8 papers this request asks for that you know exist, each with \
          its exact title, year and first author's surname (null when unsure); else an empty \
-         list. Each is looked up and checked."
+         list. Each is looked up and checked.\n\
+         - venues: only when the request limits papers to named journals or conferences, each \
+         one's full name as a bibliographic index lists it (\"NeurIPS\" is \"Neural Information \
+         Processing Systems\", \"ACL\" is \"Annual Meeting of the Association for Computational \
+         Linguistics\"); else an empty list."
     } else {
         ""
     };
@@ -5869,13 +6030,16 @@ impl Scout {
                         "additionalProperties": false
                     }
                 });
+                schema["properties"]["venues"] =
+                    json!({"type": "array", "items": {"type": "string"}});
                 schema["required"] = json!([
                     "domains",
                     "after_date",
                     "openalex_search",
                     "before_date",
                     "publication_types",
-                    "landmark_papers"
+                    "landmark_papers",
+                    "venues"
                 ]);
             }
             let prompt = scholarly_plan_prompt(&mission.query, &self.today, list);
@@ -5923,6 +6087,11 @@ impl Scout {
             .filter(|_| list);
         let types = if list {
             crate::scholar::list_work_types(&raw.publication_types)
+        } else {
+            Vec::new()
+        };
+        let venue_sources = if list {
+            self.venue_sources(&raw.venues).await
         } else {
             Vec::new()
         };
@@ -5976,6 +6145,20 @@ impl Scout {
                     "The request allows other kinds too, or does not limit the kind.",
                 ),
             ));
+        }
+        if !venue_sources.is_empty() {
+            qs.push((
+                "venues".into(),
+                noul(
+                    "Does `request` limit the papers to particular journals or conferences, so \
+                     that a paper published anywhere else cannot qualify?",
+                    "The request allows only papers published in the venues it names.",
+                    "The request names no venue limit, or a venue only describes the subject.",
+                ),
+            ));
+            for k in 0..venue_sources.len() {
+                qs.push((format!("v{k}"), venue_source_question(k)));
+            }
         }
         let ids: Vec<String> = (0..candidates.len()).map(|i| format!("c{i}")).collect();
         if use_planner && candidates.len() >= 2 {
@@ -6036,6 +6219,14 @@ impl Scout {
             state["before_date"] = json!(before);
             state["publication_types"] = json!(types);
         }
+        if !venue_sources.is_empty() {
+            state["venue_sources"] = venue_sources
+                .iter()
+                .enumerate()
+                .map(|(k, v)| (format!("v{k}"), Value::String(v.describe())))
+                .collect::<serde_json::Map<String, Value>>()
+                .into();
+        }
         let answers = self
             .timed(
                 "1e scholarly plan (Jev)",
@@ -6058,6 +6249,11 @@ impl Scout {
         if sane("types").is_some_and(|p| p >= crate::scholar::AFTER_DATE_FLOOR) {
             plan.work_types = types;
         }
+        let venue_verdicts: Vec<Option<f64>> = (0..venue_sources.len())
+            .map(|k| sane(&format!("v{k}")))
+            .collect();
+        plan.venue_filter =
+            crate::scholar::venue_filter(&venue_sources, sane("venues"), &venue_verdicts);
         plan.openalex_pick = ids.iter().position(|id| *id == a.choice("oa")).unwrap_or(0);
         tracing::info!(
             domains = plan.domains.len(),
@@ -6065,11 +6261,50 @@ impl Scout {
             after_date = ?plan.after_date,
             before_date = ?plan.before_date,
             work_types = ?plan.work_types,
+            venue_filter = ?plan.venue_filter,
             openalex = ?plan.openalex_queries.get(plan.openalex_pick),
             "scholarly plan settled"
         );
         plan
     }
+}
+
+impl Scout {
+    /// The OpenAlex sources the planner's venue names match, for Jev to
+    /// confirm one by one; duplicates dropped.
+    async fn venue_sources(&self, names: &[String]) -> Vec<crate::scholar::SourceHit> {
+        let names: Vec<&String> = names
+            .iter()
+            .filter(|n| !n.trim().is_empty())
+            .take(VENUE_NAMES_MAX)
+            .collect();
+        let found =
+            futures::future::join_all(names.iter().map(|n| self.scholar.search_sources(n))).await;
+        let mut out: Vec<crate::scholar::SourceHit> = Vec::new();
+        for hit in found.into_iter().flatten().flatten() {
+            if !out.iter().any(|o| o.id == hit.id) {
+                out.push(hit);
+            }
+        }
+        out
+    }
+}
+
+/// Venue names the planner may give per list: each costs one sources search.
+const VENUE_NAMES_MAX: usize = 6;
+
+/// Is source `k` one of the venues the request names? Sister journals and
+/// tracks are other venues: "Nature" is not Nature Biotechnology (L2x).
+fn venue_source_question(k: usize) -> Value {
+    noul(
+        &format!(
+            "Is `venue_sources.v{k}` one of the journals or conferences `request` limits papers \
+             to, under its full name, abbreviation or proceedings title?"
+        ),
+        "It is that same journal or conference.",
+        "It is another venue: a sister journal, a workshop, a findings or demo track, or a \
+         venue with a similar name.",
+    )
 }
 
 pub struct Scout {
@@ -7003,6 +7238,7 @@ impl Scout {
             paper_list: false,
             wants_retracted: false,
             subject_constraints: Vec::new(),
+            bibliographic_constraints: Vec::new(),
             importance_constraints: Vec::new(),
             ranked_by_importance: false,
             term_question: false,
@@ -7443,6 +7679,7 @@ impl Scout {
             paper_list: false,
             wants_retracted: false,
             subject_constraints: Vec::new(),
+            bibliographic_constraints: Vec::new(),
             importance_constraints: Vec::new(),
             ranked_by_importance: false,
             term_question: false,
@@ -12811,6 +13048,10 @@ impl Scout {
         qs.extend(
             (0..m.constraints.len()).map(|j| (format!("i{j}"), importance_constraint_question(j))),
         );
+        qs.extend(
+            (0..m.constraints.len())
+                .map(|j| (format!("b{j}"), bibliographic_constraint_question(j))),
+        );
         let state = json!({
             "request": m.query,
             "entity_type": m.entity_type,
@@ -12833,13 +13074,31 @@ impl Scout {
         m.paper_list = held("paper");
         m.wants_retracted = m.paper_list && held("retracted");
         if m.paper_list {
-            // The token rule nominates, Jev decides: L2's venue and date
-            // criteria were read as "subject" once (2026-12-12).
+            let noul_of = |id: &str| {
+                answers
+                    .as_ref()
+                    .ok()
+                    .filter(|a| a.is_sane(id))
+                    .map(|a| a.noul(id))
+            };
+            m.bibliographic_constraints = m
+                .constraints
+                .iter()
+                .enumerate()
+                .map(|(j, c)| is_bibliographic_constraint(noul_of(&format!("b{j}")), c))
+                .collect();
             m.subject_constraints = m
                 .constraints
                 .iter()
                 .enumerate()
-                .map(|(j, c)| carries_constraint(&m.topic, c) && held(&format!("s{j}")))
+                .map(|(j, c)| {
+                    is_subject_constraint(
+                        carries_constraint(&m.topic, c),
+                        held(&format!("s{j}")),
+                        noul_of(&format!("b{j}")),
+                        c,
+                    )
+                })
                 .collect();
             m.importance_constraints = (0..m.constraints.len())
                 .map(|j| held(&format!("i{j}")))
@@ -12852,6 +13111,7 @@ impl Scout {
                 fields = ?m.fields,
                 wants_retracted = m.wants_retracted,
                 subject_constraints = ?m.subject_constraints,
+                bibliographic_constraints = ?m.bibliographic_constraints,
                 importance_constraints = ?m.importance_constraints,
                 ranked_by_importance = m.ranked_by_importance,
                 "paper list"
@@ -12892,6 +13152,7 @@ impl Scout {
             facts.extend(retraction_fact(
                 rec.paper.as_ref().and_then(|p| p.retraction),
             ));
+            facts.extend(venues_fact(rec.paper.as_ref()));
             let facts = facts.join("; ");
             let abs = rec
                 .paper
@@ -23567,6 +23828,128 @@ mod tests {
             openalex_candidates(&plain, " "),
             ["difference-in-differences staggered adoption"]
         );
+    }
+
+    #[test]
+    fn venue_date_and_type_limits_are_never_subject_constraints() {
+        // L2, round 4: the topic carried the venue and Jev read it "subject".
+        let venue = "published at NeurIPS, ICLR, ACL or NAACL";
+        assert!(!is_subject_constraint(true, true, Some(0.9), venue));
+        // A year decides even when Jev's bibliographic noul says no.
+        assert!(!is_subject_constraint(
+            true,
+            true,
+            Some(0.1),
+            "published in 2012 or 2013"
+        ));
+        assert!(is_bibliographic_constraint(None, "published since 2013"));
+        // Unanswered: checked per work, never folded into the topic.
+        assert!(!is_subject_constraint(true, true, None, "about CRISPR"));
+        assert!(is_subject_constraint(
+            true,
+            true,
+            Some(0.2),
+            "about CRISPR-Cas9 genome editing"
+        ));
+        assert!(!is_subject_constraint(
+            false,
+            true,
+            Some(0.2),
+            "about CRISPR"
+        ));
+        assert!(!is_subject_constraint(
+            true,
+            false,
+            Some(0.2),
+            "about CRISPR"
+        ));
+        assert!(names_year("between 2017 and 2020"));
+        assert!(!names_year("GWTC-3 catalog") && !names_year("10000 patients"));
+    }
+
+    #[test]
+    fn list_queries_leave_bibliographic_limits_out() {
+        let c = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let l2 = c(&[
+            "published at NeurIPS, ICLR, ACL or NAACL",
+            "published between 2017 and 2020",
+            "introduces a pre-trained Transformer language model",
+        ]);
+        assert_eq!(
+            list_search_topic(
+                "landmark papers introducing pre-trained Transformer language models published \
+                 at NeurIPS, ICLR, ACL or NAACL",
+                &l2,
+                &[true, true, false],
+            ),
+            "landmark papers introducing pre-trained Transformer language models"
+        );
+        let l2x = c(&[
+            "demonstrates CRISPR-Cas9 as a programmable genome-editing tool",
+            "published in Science or Nature",
+            "published in 2012 or 2013",
+        ]);
+        assert_eq!(
+            list_search_topic(
+                "foundational CRISPR-Cas9 genome-editing papers published in Science or Nature in \
+                 2012 or 2013",
+                &l2x,
+                &[false, true, true],
+            ),
+            "foundational CRISPR-Cas9 genome-editing papers"
+        );
+        // Nothing bibliographic: the topic is kept as it is.
+        assert_eq!(
+            list_search_topic("conformal prediction under distribution shift", &[], &[]),
+            "conformal prediction under distribution shift"
+        );
+        let anchors = c(&["CRISPR-Cas9", "Science", "Nature"]);
+        assert_eq!(
+            list_query_anchors(&anchors, &l2x, &[false, true, true]),
+            ["CRISPR-Cas9"]
+        );
+        assert_eq!(
+            list_query_anchors(&anchors, &l2x, &[false, false, false]),
+            anchors
+        );
+        let m = Mission {
+            topic: "landmark papers introducing pre-trained Transformer language models \
+                    published at NeurIPS, ICLR, ACL or NAACL"
+                .into(),
+            anchors: c(&["NeurIPS", "ICLR", "ACL", "NAACL"]),
+            constraints: l2,
+            bibliographic_constraints: vec![true, true, false],
+            paper_list: true,
+            ..Default::default()
+        };
+        let qs: Vec<String> = openalex_candidates(&m, "pretrained transformer language model")
+            .iter()
+            .map(|q| list_query(q))
+            .collect();
+        assert_eq!(
+            qs,
+            [
+                "pre-trained Transformer language models",
+                "pretrained transformer language model",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_recorded_venue_is_a_work_fact() {
+        let meta = PaperMeta {
+            venues: vec![
+                "arXiv".into(),
+                "neural information processing systems".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            venues_fact(Some(&meta)).as_deref(),
+            Some("all recorded venues=arXiv | neural information processing systems")
+        );
+        assert_eq!(venues_fact(Some(&PaperMeta::default())), None);
+        assert_eq!(venues_fact(None), None);
     }
 
     #[test]

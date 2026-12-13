@@ -797,6 +797,27 @@ impl Work {
             })
     }
 
+    /// The distinct journal and proceedings names of the work's locations.
+    pub fn venue_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for s in self.all_locations().filter_map(|l| l.source.as_ref()) {
+            if !s
+                .kind
+                .as_deref()
+                .is_some_and(|t| VENUE_SOURCE_TYPES.contains(&t))
+            {
+                continue;
+            }
+            let Some(n) = s.display_name.as_deref().map(|v| clean_meta_text(v, 150)) else {
+                continue;
+            };
+            if !n.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&n)) {
+                out.push(n);
+            }
+        }
+        out
+    }
+
     /// Where a list row links when a venue publishes the work under its own DOI.
     pub fn venue_link(&self) -> Option<String> {
         self.venue_location()?
@@ -1015,6 +1036,7 @@ pub fn work_meta(w: &Work) -> PaperMeta {
         work_type: w.kind.clone().unwrap_or_default(),
         landing_url: w.link(),
         list_link: w.venue_link(),
+        venues: w.venue_names(),
         unregistered: false,
     }
 }
@@ -1369,6 +1391,91 @@ pub const AFTER_DATE_FLOOR: f64 = 0.7;
 /// valid papers. A failed ask (`None`) sends none.
 pub fn confirmed_after_date(date: Option<String>, confirmed: Option<f64>) -> Option<String> {
     date.filter(|_| confirmed.is_some_and(|p| p >= AFTER_DATE_FLOOR))
+}
+
+// --------------------------------------------------------------- venues --
+
+/// Sources read per venue name: the venue itself is near the top, and every
+/// hit costs a Jev question.
+const SOURCE_HITS: usize = 3;
+
+/// An OpenAlex source a venue name matched, for Jev to confirm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceHit {
+    /// The bare `S…` id.
+    pub id: String,
+    pub name: String,
+    /// Other names OpenAlex records ("Advances in neural information
+    /// processing systems" for NeurIPS), at most three.
+    pub aliases: Vec<String>,
+}
+
+impl SourceHit {
+    /// The source as Jev reads it: its name, then its other names.
+    pub fn describe(&self) -> String {
+        if self.aliases.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{} (also: {})", self.name, self.aliases.join("; "))
+        }
+    }
+}
+
+/// The sources of a `/sources` response; ids that do not parse are dropped.
+fn parse_source_hits(body: &Value) -> Vec<SourceHit> {
+    static S: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(|t| clean_meta_text(t, 150));
+    body.get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let id = text(r.get("id"))?.rsplit('/').next()?.to_string();
+            if !re(r"^S\d+$", &S).is_match(&id) {
+                return None;
+            }
+            let name = text(r.get("display_name")).filter(|n| !n.is_empty())?;
+            let mut aliases: Vec<String> = Vec::new();
+            let alts = r.get("alternate_titles").and_then(Value::as_array);
+            for a in std::iter::once(r.get("abbreviated_title"))
+                .chain(alts.into_iter().flatten().map(Some))
+                .filter_map(text)
+            {
+                if !a.is_empty()
+                    && !a.eq_ignore_ascii_case(&name)
+                    && !aliases.iter().any(|o| o.eq_ignore_ascii_case(&a))
+                {
+                    aliases.push(a);
+                }
+            }
+            aliases.truncate(3);
+            Some(SourceHit { id, name, aliases })
+        })
+        .collect()
+}
+
+/// At or above this, Jev confirms a venue limit or one source as a venue the
+/// request names.
+pub const VENUE_FLOOR: f64 = 0.7;
+
+/// The OpenAlex filter for a venue limit: only sources Jev confirmed, and only
+/// when it also confirmed the request limits papers to venues. A wrong source
+/// silently hides valid papers, so a failed ask (`None`) sends no filter.
+pub fn venue_filter(
+    sources: &[SourceHit],
+    limit: Option<f64>,
+    verdicts: &[Option<f64>],
+) -> Option<String> {
+    if !limit.is_some_and(|p| p >= VENUE_FLOOR) {
+        return None;
+    }
+    let mut ids: Vec<&str> = Vec::new();
+    for (s, v) in sources.iter().zip(verdicts) {
+        if v.is_some_and(|p| p >= VENUE_FLOOR) && !ids.contains(&s.id.as_str()) {
+            ids.push(&s.id);
+        }
+    }
+    (!ids.is_empty()).then(|| format!("locations.source.id:{}", ids.join("|")))
 }
 
 // ------------------------------------------------------------ term check --
@@ -2132,6 +2239,47 @@ impl Scholar {
             c.put_raw("openalex", query, limit, &policy, body);
         }
         Some(parsed)
+    }
+
+    /// OpenAlex sources (journals, proceedings) matching a venue name: one
+    /// billed search, cached like a works search. `None` when refused or failed.
+    pub async fn search_sources(&self, name: &str) -> Option<Vec<SourceHit>> {
+        let name = clean_meta_text(name, 150);
+        if name.is_empty() {
+            return None;
+        }
+        let raw = match self
+            .cache
+            .as_ref()
+            .and_then(|c| c.get_raw("openalex-sources", &name, SOURCE_HITS, ""))
+        {
+            Some(raw) => raw,
+            None => {
+                if !self.budget.try_spend() {
+                    return None;
+                }
+                let url = self.openalex_url(
+                    "/sources",
+                    &[
+                        ("search", name.clone()),
+                        ("per-page", SOURCE_HITS.to_string()),
+                        (
+                            "select",
+                            "id,display_name,type,alternate_titles,abbreviated_title".to_string(),
+                        ),
+                    ],
+                );
+                let (body, cost) = self
+                    .get_json(&url, SEARCH_TIMEOUT, Api::OpenAlexSearch)
+                    .await?;
+                self.budget.record_cost(cost);
+                if let Some(c) = &self.cache {
+                    c.put_raw("openalex-sources", &name, SOURCE_HITS, "", body.clone());
+                }
+                body
+            }
+        };
+        Some(parse_source_hits(&raw))
     }
 
     /// A free lookup by `doi:…`, `pmid:…` or `pmcid:…`.
@@ -3199,6 +3347,70 @@ mod tests {
         let more = policy_domains(&["econometricsociety.org".into(), "arxiv.org".into()]);
         assert_eq!(more.len(), ACADEMIC_CORE_DOMAINS.len() + 1);
         assert!(more.iter().all(|d| !d.contains('/')));
+    }
+
+    #[test]
+    fn venue_filter_holds_only_confirmed_sources() {
+        let hit = |id: &str, name: &str| SourceHit {
+            id: id.into(),
+            name: name.into(),
+            aliases: Vec::new(),
+        };
+        let sources = [
+            hit("S3880285", "Science"),
+            hit("S106296714", "Lecture notes in computer science"),
+            hit("S137773608", "Nature"),
+            hit("S106963461", "Nature Biotechnology"),
+        ];
+        let v = [Some(0.95), Some(0.02), Some(0.9), Some(0.1)];
+        assert_eq!(
+            venue_filter(&sources, Some(0.9), &v).as_deref(),
+            Some("locations.source.id:S3880285|S137773608")
+        );
+        // No confirmed limit, or no confirmed source: no filter.
+        assert_eq!(venue_filter(&sources, Some(0.5), &v), None);
+        assert_eq!(venue_filter(&sources, None, &v), None);
+        assert_eq!(
+            venue_filter(&sources, Some(0.9), &[None, None, None, None]),
+            None
+        );
+    }
+
+    #[test]
+    fn source_hits_parse_with_their_other_names() {
+        let body = serde_json::json!({"results": [
+            {"id": "https://openalex.org/S4363606243", "display_name": "neural information processing systems",
+             "abbreviated_title": null, "alternate_titles": ["Advances in neural information processing systems"]},
+            {"id": "https://openalex.org/not-a-source", "display_name": "x"},
+            {"id": "https://openalex.org/S1", "display_name": ""},
+        ]});
+        let hits = parse_source_hits(&body);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "S4363606243");
+        assert_eq!(
+            hits[0].describe(),
+            "neural information processing systems (also: Advances in neural information processing systems)"
+        );
+    }
+
+    #[test]
+    fn venue_names_cover_every_publishing_location() {
+        let w: Work = serde_json::from_value(serde_json::json!({
+            "primary_location": {"source": {"display_name": "arXiv (Cornell University)", "type": "repository"}},
+            "locations": [
+                {"source": {"display_name": "neural information processing systems", "type": "conference"}},
+                {"source": {"display_name": "Neural Information Processing Systems", "type": "conference"}},
+                {"source": {"display_name": "Journal of Machine Learning Research", "type": "journal"}},
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            w.venue_names(),
+            [
+                "neural information processing systems",
+                "Journal of Machine Learning Research"
+            ]
+        );
     }
 
     #[test]
