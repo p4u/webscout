@@ -5401,6 +5401,39 @@ fn work_topic_question(topic: &str, title: &str, abstract_text: &str) -> Value {
     )
 }
 
+/// Is the work itself the kind of paper the request names? The topic noul
+/// reads "about RCTs": L3x's meta-analyses scored 0.86 on it (round 4).
+fn work_kind_question(kind: &str, title: &str, work_type: &str, abstract_text: &str) -> Value {
+    let abstract_clause = if abstract_text.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Its abstract reads: {}",
+            truncate(abstract_text, WORK_ABSTRACT_CHARS)
+        )
+    };
+    let type_clause = if work_type.is_empty() {
+        String::new()
+    } else {
+        format!(" (indexed as type `{work_type}`)")
+    };
+    noul(
+        &format!(
+            "The work `{title}`{type_clause}.{abstract_clause} Is this work itself a {kind}, as \
+             `request` asks, rather than a review, meta-analysis, commentary, protocol, talk, \
+             news item or another document about one?"
+        ),
+        &format!("yes: the work itself is a {kind}"),
+        "no: it is another kind of document, or only discusses one",
+    )
+}
+
+/// The planner's item kind, kept only when Jev confirms the request limits
+/// works to it; a failed ask judges no kind.
+fn confirmed_item_kind(kind: Option<String>, confirmed: Option<f64>) -> Option<String> {
+    kind.filter(|_| confirmed.is_some_and(|p| p >= PAPER_LIST_FLOOR))
+}
+
 /// Does constraint `j` only restate the list's subject? Measured round 2
 /// (2026-12-12, L5): asked per work, "focuses on DiD with staggered adoption
 /// and heterogeneous effects" read `ambiguous` on Callaway and Sant'Anna.
@@ -5738,6 +5771,9 @@ struct ScholarlyPlan {
     named_papers: Vec<NamedPaper>,
     /// Paper lists: the Jev-confirmed venue sources as an OpenAlex filter.
     venue_filter: Option<String>,
+    /// Paper lists: the kind each work must itself be ("randomized controlled
+    /// trial"), Jev-confirmed and judged per work.
+    item_kind: Option<String>,
 }
 
 impl ScholarlyPlan {
@@ -5781,6 +5817,8 @@ struct PlannerScholarly {
     landmark_papers: Vec<PlannerPaper>,
     #[serde(default)]
     venues: Vec<String>,
+    #[serde(default)]
+    item_kind: Option<String>,
 }
 
 /// A paper the planner names for a list: looked up by title, never trusted.
@@ -6004,7 +6042,10 @@ fn scholarly_plan_prompt(request: &str, today: &str, list: bool) -> String {
          - venues: only when the request limits papers to named journals or conferences, each \
          one's full name as a bibliographic index lists it (\"NeurIPS\" is \"Neural Information \
          Processing Systems\", \"ACL\" is \"Annual Meeting of the Association for Computational \
-         Linguistics\"); else an empty list."
+         Linguistics\"); else an empty list.\n\
+         - item_kind: only when the request asks for one kind of document (\"randomized \
+         controlled trials\", \"catalog papers\", \"surveys\"), that kind in the singular; else \
+         null."
     } else {
         ""
     };
@@ -6069,6 +6110,7 @@ impl Scout {
                 });
                 schema["properties"]["venues"] =
                     json!({"type": "array", "items": {"type": "string"}});
+                schema["properties"]["item_kind"] = json!({"type": ["string", "null"]});
                 schema["required"] = json!([
                     "domains",
                     "after_date",
@@ -6076,7 +6118,8 @@ impl Scout {
                     "before_date",
                     "publication_types",
                     "landmark_papers",
-                    "venues"
+                    "venues",
+                    "item_kind"
                 ]);
             }
             let prompt = scholarly_plan_prompt(&mission.query, &self.today, list);
@@ -6132,6 +6175,11 @@ impl Scout {
         } else {
             Vec::new()
         };
+        let item_kind = raw
+            .item_kind
+            .as_deref()
+            .map(|k| crate::scholar::clean_meta_text(k, 80))
+            .filter(|k| list && !k.is_empty());
 
         let mut qs: Vec<(String, Value)> = Vec::new();
         for (i, _) in domains.iter().enumerate() {
@@ -6180,6 +6228,19 @@ impl Scout {
                      that a work of any kind outside `publication_types` cannot qualify?",
                     "The request allows only those kinds of publication.",
                     "The request allows other kinds too, or does not limit the kind.",
+                ),
+            ));
+        }
+        if item_kind.is_some() {
+            qs.push((
+                "kind".into(),
+                noul(
+                    "Does `request` ask only for works that are themselves `item_kind`, so that \
+                     a review, meta-analysis, commentary, talk or news item about such work \
+                     cannot qualify?",
+                    "Only works that are themselves of that kind qualify.",
+                    "Other kinds of work qualify too, or `item_kind` is not what the request \
+                     asks for.",
                 ),
             ));
         }
@@ -6255,6 +6316,7 @@ impl Scout {
         if list {
             state["before_date"] = json!(before);
             state["publication_types"] = json!(types);
+            state["item_kind"] = json!(item_kind);
         }
         if !venue_sources.is_empty() {
             state["venue_sources"] = venue_sources
@@ -6291,6 +6353,7 @@ impl Scout {
             .collect();
         plan.venue_filter =
             crate::scholar::venue_filter(&venue_sources, sane("venues"), &venue_verdicts);
+        plan.item_kind = confirmed_item_kind(item_kind, sane("kind"));
         plan.openalex_pick = ids.iter().position(|id| *id == a.choice("oa")).unwrap_or(0);
         tracing::info!(
             domains = plan.domains.len(),
@@ -6299,6 +6362,7 @@ impl Scout {
             before_date = ?plan.before_date,
             work_types = ?plan.work_types,
             venue_filter = ?plan.venue_filter,
+            item_kind = ?plan.item_kind,
             openalex = ?plan.openalex_queries.get(plan.openalex_pick),
             "scholarly plan settled"
         );
@@ -9040,6 +9104,8 @@ struct PaperRun {
     contradicted_by: Vec<usize>,
     not_publications: usize,
     out_of_dates: usize,
+    /// Works of another kind than the one the request names (`item_kind`).
+    wrong_kind: usize,
 }
 
 /// Which planner-named papers the list lacks: not in the index by title, year
@@ -9515,6 +9581,15 @@ impl Scout {
                 run.out_of_dates
             ));
         }
+        if run.wrong_kind > 0
+            && let Some(kind) = &plan.item_kind
+        {
+            report.notes.push(format!(
+                "{} candidate work(s) left out: judged not to be a {kind} themselves (a review, \
+                 commentary, talk or other document about one).",
+                run.wrong_kind
+            ));
+        }
         if run.not_publications > 0 {
             report.notes.push(format!(
                 "{} candidate record(s) left out: datasets, errata or other records that are \
@@ -9636,8 +9711,11 @@ impl Scout {
             recs.push((key, rec));
         }
         run.judged += recs.len();
-        let (contradicted, off_topic, by) = self
-            .timed("3c judge works", self.judge_works(mission, &mut recs))
+        let (contradicted, off_topic, by, wrong_kind) = self
+            .timed(
+                "3c judge works",
+                self.judge_works(mission, plan.item_kind.as_deref(), &mut recs),
+            )
             .await;
         for (j, n) in by.into_iter().enumerate() {
             if let Some(t) = run.contradicted_by.get_mut(j) {
@@ -9646,6 +9724,7 @@ impl Scout {
         }
         report.stats.excluded_contradicted += contradicted;
         report.stats.off_topic_papers += off_topic;
+        run.wrong_kind += wrong_kind;
         let asks: Vec<(usize, String, PaperMeta, Option<bool>)> = recs
             .iter()
             .enumerate()
@@ -13179,10 +13258,11 @@ impl Scout {
     async fn judge_works(
         &self,
         mission: &Mission,
+        kind: Option<&str>,
         recs: &mut Vec<(String, Record)>,
-    ) -> (usize, usize, Vec<usize>) {
+    ) -> (usize, usize, Vec<usize>, usize) {
         if recs.is_empty() {
-            return (0, 0, vec![0; mission.constraints.len()]);
+            return (0, 0, vec![0; mission.constraints.len()], 0);
         }
         let topic = goal_topic(mission);
         // An importance qualifier is judged like a subject constraint: no record
@@ -13210,16 +13290,34 @@ impl Scout {
                 rec.paper.as_ref().and_then(|p| p.retraction),
             ));
             facts.extend(venues_fact(rec.paper.as_ref()));
+            facts.extend(
+                rec.paper
+                    .as_ref()
+                    .map(|p| p.work_type.as_str())
+                    .filter(|t| !t.is_empty())
+                    .map(|t| format!("openalex_type={t}")),
+            );
             let facts = facts.join("; ");
             let abs = rec
                 .paper
                 .as_ref()
                 .map(|p| p.abstract_text.as_str())
                 .unwrap_or("");
+            let work_type = rec
+                .paper
+                .as_ref()
+                .map(|p| p.work_type.as_str())
+                .unwrap_or("");
             let mut qs = vec![(
                 format!("t{r}"),
                 work_topic_question(topic, rec.get("title"), abs),
             )];
+            if let Some(kind) = kind {
+                qs.push((
+                    format!("k{r}"),
+                    work_kind_question(kind, rec.get("title"), work_type, abs),
+                ));
+            }
             for (j, c) in mission.constraints.iter().enumerate() {
                 if !asked(j) {
                     continue;
@@ -13238,7 +13336,9 @@ impl Scout {
         };
         let questions_of = &questions_of;
         // A work's topic and constraint questions share a request.
-        let per_work = 1 + (0..mission.constraints.len()).filter(|&j| asked(j)).count();
+        let per_work = 1
+            + usize::from(kind.is_some())
+            + (0..mission.constraints.len()).filter(|&j| asked(j)).count();
         let works_per_request = (WORK_CONSTRAINT_BATCH / per_work).max(1);
         let state = json!({
             "today": &self.today,
@@ -13265,7 +13365,7 @@ impl Scout {
                         .into_iter()
                         .filter(|id| a.is_sane(id))
                         .map(|id| {
-                            let v = if id.starts_with('t') {
+                            let v = if id.starts_with('t') || id.starts_with('k') {
                                 (String::new(), 0.0, a.noul(&id))
                             } else {
                                 (a.choice(&id), a.probability(&id, "supports"), 0.0)
@@ -13284,6 +13384,7 @@ impl Scout {
         }
         let mut contradicted: HashSet<usize> = HashSet::new();
         let mut off_topic: HashSet<usize> = HashSet::new();
+        let mut wrong_kind: HashSet<usize> = HashSet::new();
         let mut contradicted_by = vec![0usize; mission.constraints.len()];
         for (r, (_, rec)) in recs.iter_mut().enumerate() {
             let topic_p = answers.get(&format!("t{r}")).map(|(_, _, p)| *p);
@@ -13295,6 +13396,15 @@ impl Scout {
                     off_topic.insert(r);
                 }
                 WorkTopic::Unverified => rec.topic_unverified = true,
+            }
+            if kind.is_some() {
+                match work_topic(answers.get(&format!("k{r}")).map(|(_, _, p)| *p)) {
+                    WorkTopic::On => {}
+                    WorkTopic::Off => {
+                        wrong_kind.insert(r);
+                    }
+                    WorkTopic::Unverified => rec.topic_unverified = true,
+                }
             }
             if mission.constraints.is_empty() {
                 continue;
@@ -13333,15 +13443,23 @@ impl Scout {
         }
         let mut idx = 0;
         recs.retain(|_| {
-            let keep = !contradicted.contains(&idx) && !off_topic.contains(&idx);
+            let keep = !contradicted.contains(&idx)
+                && !off_topic.contains(&idx)
+                && !wrong_kind.contains(&idx);
             idx += 1;
             keep
         });
-        // A contradicted work counts there even when also off topic.
+        // A contradicted work counts there even when also off topic, and an
+        // off-topic one there even when also of the wrong kind.
+        let wrong_kind = wrong_kind
+            .iter()
+            .filter(|r| !contradicted.contains(r) && !off_topic.contains(r))
+            .count();
         (
             contradicted.len(),
             off_topic.difference(&contradicted).count(),
             contradicted_by,
+            wrong_kind,
         )
     }
 
@@ -24659,6 +24777,29 @@ mod tests {
         apply_status_verdicts(&mut rec, &mission);
         assert_eq!(rec.constraint_status, [Supports, NotAddressed]);
         assert_eq!(rec.constraint_support, 0.0);
+    }
+
+    #[test]
+    fn a_named_kind_is_judged_per_work_only_when_confirmed() {
+        let k = || Some("randomized controlled trial".to_string());
+        assert_eq!(confirmed_item_kind(k(), Some(0.9)), k());
+        assert_eq!(confirmed_item_kind(k(), Some(0.5)), None);
+        assert_eq!(confirmed_item_kind(k(), None), None);
+        assert_eq!(confirmed_item_kind(None, Some(1.0)), None);
+        let q = work_kind_question(
+            "randomized controlled trial",
+            "Ivermectin for COVID-19: a meta-analysis",
+            "review",
+            "We pooled 24 trials.",
+        );
+        let text = q.to_string();
+        assert!(text.contains("indexed as type `review`"));
+        assert!(text.contains("itself a randomized controlled trial"));
+        assert!(text.contains("We pooled 24 trials."));
+        // Paratext, peer reviews and OpenAlex's `other` never become rows.
+        for t in ["paratext", "peer-review", "other"] {
+            assert!(crate::scholar::NOT_PUBLICATIONS.contains(&t), "{t}");
+        }
     }
 
     #[test]

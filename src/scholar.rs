@@ -81,6 +81,7 @@ const UNPUBLISHED_TYPES: &[&str] = &["preprint", "posted-content", "report", "di
 /// OpenAlex work types that are no publication at all: never a list row.
 pub const NOT_PUBLICATIONS: &[&str] = &[
     "dataset",
+    "other",
     "paratext",
     "erratum",
     "peer-review",
