@@ -5504,6 +5504,43 @@ fn retraction_fact(r: Option<Retraction>) -> Option<String> {
     )
 }
 
+/// Is constraint `j` only "not retracted"? Code's retraction check settles it.
+fn retraction_constraint_question(j: usize) -> Value {
+    noul(
+        &format!(
+            "Is `constraints.c{j}` only the exclusion of retracted or withdrawn papers, with no \
+             other condition?"
+        ),
+        "It only excludes retracted or withdrawn papers.",
+        "It asks something else, or more than that.",
+    )
+}
+
+/// "Not retracted" read off the checked status: an unchecked or unknown
+/// status leaves the row unverified, never met.
+fn retraction_verdict(r: Option<Retraction>) -> ConstraintVerdict {
+    match r {
+        Some(Retraction::Clear) => ConstraintVerdict::Supports,
+        Some(Retraction::Retracted) => ConstraintVerdict::Contradicts,
+        Some(Retraction::Unknown) | None => ConstraintVerdict::NotAddressed,
+    }
+}
+
+/// A work's "not retracted" verdicts once its status is settled. Round 4:
+/// judged before Crossref answered, L3's trials read `not_addressed` and
+/// were never complete.
+fn apply_status_verdicts(rec: &mut Record, mission: &Mission) {
+    let r = rec.paper.as_ref().and_then(|p| p.retraction);
+    for (j, v) in rec.constraint_status.iter_mut().enumerate() {
+        if mission.status_constraints.get(j) == Some(&true) {
+            *v = retraction_verdict(r);
+            if !v.is_satisfied() {
+                rec.constraint_support = 0.0;
+            }
+        }
+    }
+}
+
 /// A subject constraint's verdict, read off the work's topic noul.
 fn subject_verdict(topic: WorkTopic) -> ConstraintVerdict {
     match topic {
@@ -7239,6 +7276,7 @@ impl Scout {
             wants_retracted: false,
             subject_constraints: Vec::new(),
             bibliographic_constraints: Vec::new(),
+            status_constraints: Vec::new(),
             importance_constraints: Vec::new(),
             ranked_by_importance: false,
             term_question: false,
@@ -7680,6 +7718,7 @@ impl Scout {
             wants_retracted: false,
             subject_constraints: Vec::new(),
             bibliographic_constraints: Vec::new(),
+            status_constraints: Vec::new(),
             importance_constraints: Vec::new(),
             ranked_by_importance: false,
             term_question: false,
@@ -9282,7 +9321,9 @@ impl Scout {
             );
 
             if !extra_fields.is_empty() {
-                let todo: Vec<String> = run
+                // Every kept work, best ranked first: gated on its verdicts,
+                // L3's RECOVERY and Solidarity never had a finding read (round 4).
+                let mut todo: Vec<(&String, &Record)> = run
                     .store
                     .iter()
                     .filter(|(k, r)| {
@@ -9290,9 +9331,11 @@ impl Scout {
                             && extra_fields
                                 .iter()
                                 .any(|f| r.fields.get(f).is_none_or(|v| v.trim().is_empty()))
-                            && r.constraint_status.iter().all(|v| v.is_satisfied())
-                            && !r.topic_unverified
                     })
+                    .collect();
+                todo.sort_by(|a, b| record_order(a.1, b.1, mission, RecordOrder::Papers));
+                let todo: Vec<String> = todo
+                    .into_iter()
                     .map(|(k, _)| k.clone())
                     .take(ABSTRACT_FILLS_PER_ROUND)
                     .collect();
@@ -9634,6 +9677,9 @@ impl Scout {
                 r.paper.as_ref().and_then(|p| p.retraction) != Some(Retraction::Retracted)
             });
             report.stats.retracted_excluded += before - recs.len();
+        }
+        for (_, rec) in recs.iter_mut() {
+            apply_status_verdicts(rec, mission);
         }
         report.stats.papers_resolved += recs.len();
         let admitted = recs.len();
@@ -13052,6 +13098,9 @@ impl Scout {
             (0..m.constraints.len())
                 .map(|j| (format!("b{j}"), bibliographic_constraint_question(j))),
         );
+        qs.extend(
+            (0..m.constraints.len()).map(|j| (format!("r{j}"), retraction_constraint_question(j))),
+        );
         let state = json!({
             "request": m.query,
             "entity_type": m.entity_type,
@@ -13103,6 +13152,9 @@ impl Scout {
             m.importance_constraints = (0..m.constraints.len())
                 .map(|j| held(&format!("i{j}")))
                 .collect();
+            m.status_constraints = (0..m.constraints.len())
+                .map(|j| !m.wants_retracted && held(&format!("r{j}")))
+                .collect();
             m.ranked_by_importance =
                 held("importance") || m.importance_constraints.iter().any(|&b| b);
             m.fields = fold_paper_fields(&m.fields);
@@ -13112,6 +13164,7 @@ impl Scout {
                 wants_retracted = m.wants_retracted,
                 subject_constraints = ?m.subject_constraints,
                 bibliographic_constraints = ?m.bibliographic_constraints,
+                status_constraints = ?m.status_constraints,
                 importance_constraints = ?m.importance_constraints,
                 ranked_by_importance = m.ranked_by_importance,
                 "paper list"
@@ -13138,6 +13191,10 @@ impl Scout {
             mission.subject_constraints.get(j) == Some(&true)
                 || mission.importance_constraints.get(j) == Some(&true)
         };
+        // "Not retracted" is code's retraction check, settled after this
+        // judgment for most works (`apply_status_verdicts`).
+        let is_status = |j: usize| mission.status_constraints.get(j) == Some(&true);
+        let asked = |j: usize| !is_subject(j) && !is_status(j);
         let questions_of = |r: usize| -> Vec<(String, Value)> {
             let rec = &recs[r].1;
             let mut facts: Vec<String> = PAPER_FIELDS
@@ -13164,7 +13221,7 @@ impl Scout {
                 work_topic_question(topic, rec.get("title"), abs),
             )];
             for (j, c) in mission.constraints.iter().enumerate() {
-                if is_subject(j) {
+                if !asked(j) {
                     continue;
                 }
                 let gloss = mission
@@ -13181,10 +13238,7 @@ impl Scout {
         };
         let questions_of = &questions_of;
         // A work's topic and constraint questions share a request.
-        let per_work = 1
-            + (0..mission.constraints.len())
-                .filter(|&j| !is_subject(j))
-                .count();
+        let per_work = 1 + (0..mission.constraints.len()).filter(|&j| asked(j)).count();
         let works_per_request = (WORK_CONSTRAINT_BATCH / per_work).max(1);
         let state = json!({
             "today": &self.today,
@@ -13248,7 +13302,11 @@ impl Scout {
             rec.constraint_status = Vec::with_capacity(mission.constraints.len());
             let mut support: f64 = 1.0;
             for j in 0..mission.constraints.len() {
-                let (verdict, p) = if is_subject(j) {
+                let (verdict, p) = if is_status(j) {
+                    // Never lowers support here; `apply_status_verdicts` does.
+                    let r = rec.paper.as_ref().and_then(|p| p.retraction);
+                    (retraction_verdict(r), 1.0)
+                } else if is_subject(j) {
                     (subject_verdict(topic_verdict), topic_p.unwrap_or(0.0))
                 } else {
                     answers
@@ -13256,7 +13314,7 @@ impl Scout {
                         .map(|(c, p, _)| (ConstraintVerdict::from_choice(c), *p))
                         .unwrap_or((ConstraintVerdict::NotAddressed, 0.0))
                 };
-                if verdict == ConstraintVerdict::Contradicts && !is_subject(j) {
+                if verdict == ConstraintVerdict::Contradicts && asked(j) {
                     contradicted.insert(r);
                     if let Some(n) = contradicted_by.get_mut(j) {
                         *n += 1;
@@ -24566,6 +24624,41 @@ mod tests {
                  out. Ask for more for a longer list."
             )
         );
+    }
+
+    #[test]
+    fn not_retracted_is_read_off_the_settled_status() {
+        use ConstraintVerdict::*;
+        assert_eq!(retraction_verdict(Some(Retraction::Clear)), Supports);
+        assert_eq!(retraction_verdict(Some(Retraction::Retracted)), Contradicts);
+        assert_eq!(retraction_verdict(Some(Retraction::Unknown)), NotAddressed);
+        assert_eq!(retraction_verdict(None), NotAddressed);
+        let mission = Mission {
+            constraints: vec![
+                "is a randomized controlled trial".into(),
+                "not retracted".into(),
+            ],
+            status_constraints: vec![false, true],
+            ..Default::default()
+        };
+        // Judged before Crossref answered: the placeholder gives way to the status.
+        let mut rec = Record {
+            constraint_status: vec![Supports, NotAddressed],
+            constraint_support: 0.9,
+            paper: Some(PaperMeta {
+                retraction: Some(Retraction::Clear),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        apply_status_verdicts(&mut rec, &mission);
+        assert_eq!(rec.constraint_status, [Supports, Supports]);
+        assert_eq!(rec.constraint_support, 0.9);
+        // Unchecked: unverified, never met; other verdicts untouched.
+        rec.paper.as_mut().unwrap().retraction = Some(Retraction::Unknown);
+        apply_status_verdicts(&mut rec, &mission);
+        assert_eq!(rec.constraint_status, [Supports, NotAddressed]);
+        assert_eq!(rec.constraint_support, 0.0);
     }
 
     #[test]

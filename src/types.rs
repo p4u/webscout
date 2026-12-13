@@ -219,6 +219,11 @@ pub struct Mission {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bibliographic_constraints: Vec<bool>,
 
+    /// Paper lists, per constraint (Jev): only "not retracted", which the
+    /// retraction check settles in code, never a per-work question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status_constraints: Vec<bool>,
+
     /// Paper lists (Jev): the request wants the most important papers, so
     /// citations weigh more in the order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
