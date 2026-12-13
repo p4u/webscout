@@ -1262,9 +1262,14 @@ impl AppState {
         self
     }
 
-    /// A request's academic mode: its own option, else the server's.
+    /// A request's academic mode: its own `on` or `off`, else the server's; a
+    /// request's `auto` states no preference, so a server-level `off` holds.
     fn academic_for(&self, opts: &RunOptions) -> AcademicMode {
-        opts.academic.unwrap_or(self.academic)
+        match opts.academic {
+            Some(AcademicMode::On) => AcademicMode::On,
+            Some(AcademicMode::Off) => AcademicMode::Off,
+            _ => self.academic,
+        }
     }
 
     /// Serve the built UI from `dir` (see `ui_static`).
@@ -2758,6 +2763,10 @@ mod tests {
         assert_eq!(state.academic_for(&unset), AcademicMode::Off);
         let on = RunOptions::from_map(&opts(&[("academic", json!("on"))])).unwrap();
         assert_eq!(state.academic_for(&on), AcademicMode::On);
+        // A request's `auto` is no preference: it cannot undo the server's `off`.
+        let auto = RunOptions::from_map(&opts(&[("academic", json!("auto"))])).unwrap();
+        assert_eq!(auto.academic, Some(AcademicMode::Auto));
+        assert_eq!(state.academic_for(&auto), AcademicMode::Off);
         // Advertised in the basic group, default auto.
         let spec = &spec_index()["academic"];
         assert_eq!(spec.default, json!("auto"));
