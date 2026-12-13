@@ -3,7 +3,7 @@
 //! exact-title matching, preprint labels, three-valued retraction status).
 //! Design: `docs/specs/2026-12-12-academic-mode-design.md`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -635,6 +635,37 @@ pub fn named_match(title: &str, year: Option<u32>, author: Option<&str>, w: &Wor
         Some(a) => has_author(w, a),
         None => !one_word,
     }
+}
+
+/// Content words of a title: folded, three letters or more.
+fn title_words(title: &str) -> HashSet<String> {
+    crate::scout::fold_ascii_lower(&strip_title_markup(title))
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(str::to_string)
+        .collect()
+}
+
+/// A planner-named paper whose title the planner misremembered: its first
+/// author, a year within one, and most words shared both ways. L3x named
+/// López-Medina's JAMA trial "…With Mild to Moderate COVID-19…" (round 4).
+pub fn loose_named_match(title: &str, year: Option<u32>, author: &str, w: &Work) -> bool {
+    if author.trim().is_empty() || !has_author(w, author) {
+        return false;
+    }
+    let found_year = w.publication_year.as_ref().and_then(Value::as_u64);
+    if let Some(y) = year
+        && !found_year.is_some_and(|f| u64::from(y).abs_diff(f) <= 1)
+    {
+        return false;
+    }
+    let want = title_words(title);
+    let got = title_words(w.title.as_deref().unwrap_or_default());
+    if want.is_empty() || got.is_empty() {
+        return false;
+    }
+    let shared = want.intersection(&got).count();
+    shared * 10 >= want.len() * 7 && shared * 10 >= got.len() * 7
 }
 
 /// A named-paper lookup: found, answered without it, or not answered (budget,
@@ -2547,6 +2578,19 @@ impl Scholar {
                 return Named::Found(Box::new(self.complete(&link, w).await));
             }
         }
+        // A misremembered title: a relevance search on its words, held to
+        // the named first author and year (`loose_named_match`).
+        if answered && let Some(a) = author.filter(|a| !a.trim().is_empty()) {
+            let filter =
+                year.map(|y| format!("publication_year:{}-{}", y.saturating_sub(1), y + 1));
+            let q = format!("{} {a}", normalize_title_query(title));
+            if let Some((_, works)) = self.search(&q, filter.as_deref(), None, 1, 10).await
+                && let Some(w) = works.iter().find(|w| loose_named_match(title, year, a, w))
+            {
+                let link = w.link().unwrap_or_default();
+                return Named::Found(Box::new(self.complete(&link, w).await));
+            }
+        }
         if answered {
             Named::Missing
         } else {
@@ -3348,6 +3392,38 @@ mod tests {
         let more = policy_domains(&["econometricsociety.org".into(), "arxiv.org".into()]);
         assert_eq!(more.len(), ACADEMIC_CORE_DOMAINS.len() + 1);
         assert!(more.iter().all(|d| !d.contains('/')));
+    }
+
+    #[test]
+    fn a_misremembered_title_matches_on_author_year_and_most_words() {
+        let work = |title: &str, year: u64, author: &str| -> Work {
+            serde_json::from_value(serde_json::json!({
+                "title": title,
+                "publication_year": year,
+                "authorships": [{"author": {"display_name": author}}],
+            }))
+            .unwrap()
+        };
+        let jama = work(
+            "Effect of Ivermectin on Time to Resolution of Symptoms Among Adults With Mild \
+             COVID-19",
+            2021,
+            "Eduardo López-Medina",
+        );
+        let named = "Effect of Ivermectin on Time to Resolution of Symptoms Among Adults With \
+                     Mild to Moderate COVID-19: A Randomized Clinical Trial";
+        assert!(!named_match(named, Some(2021), Some("Lopez-Medina"), &jama));
+        assert!(loose_named_match(named, Some(2021), "Lopez-Medina", &jama));
+        // Another author, another year, or another paper of the author: no.
+        assert!(!loose_named_match(named, Some(2021), "Reis", &jama));
+        assert!(!loose_named_match(named, Some(2023), "Lopez-Medina", &jama));
+        assert!(!loose_named_match(
+            "Hydroxychloroquine with or without Azithromycin in Mild-to-Moderate Covid-19",
+            Some(2021),
+            "Lopez-Medina",
+            &jama
+        ));
+        assert!(!loose_named_match(named, Some(2021), "", &jama));
     }
 
     #[test]

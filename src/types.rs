@@ -224,8 +224,8 @@ pub struct Mission {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub status_constraints: Vec<bool>,
 
-    /// Paper lists (Jev): the request wants the most important papers, so
-    /// citations weigh more in the order.
+    /// Paper lists (Jev): the request wants the most important papers. Shown
+    /// only: every list already ranks its on-topic works by citations.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ranked_by_importance: bool,
 

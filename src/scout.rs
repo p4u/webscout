@@ -5035,17 +5035,11 @@ enum RecordOrder {
     Papers,
 }
 
-/// A paper's topic probability in quarters: tenths put uncited 2026 preprints
-/// at 0.95 above Goodman-Bacon's 10,169-cited 0.94 (L5, 2026-12-12).
-fn relevance_band(r: &Record, by_importance: bool) -> i64 {
-    // Ranked by importance, any on-topic work competes on citations alone:
-    // quarters put 76-citation rows above Groth16 and Pinocchio (L1, round 3).
-    let p = r.relevance.unwrap_or(0.0);
-    if by_importance {
-        i64::from(p >= 0.5)
-    } else {
-        (p * 4.0).floor() as i64
-    }
+/// A paper's topic band: every on-topic work competes on citations alone.
+/// Quarters cut Callaway and Sant'Anna (0.65, 12,439 cites) and the
+/// Angelopoulos-Bates survey (0.57) below 25 rows of 0.75 (L5, L5x, round 4).
+fn relevance_band(r: &Record) -> i64 {
+    i64::from(r.relevance.unwrap_or(0.0) >= PAPER_TOPIC_FLOOR)
 }
 
 /// The order of a finished list: complete rows first, then `order`'s tiebreak.
@@ -5066,9 +5060,8 @@ fn record_order(
         std::cmp::Ordering::Equal if order == RecordOrder::Papers => {
             let cites = |r: &Record| r.get("citations").parse::<u64>().unwrap_or(0);
             let year = |r: &Record| r.get("year").parse::<u32>().unwrap_or(0);
-            let by_importance = mission.ranked_by_importance;
-            relevance_band(b, by_importance)
-                .cmp(&relevance_band(a, by_importance))
+            relevance_band(b)
+                .cmp(&relevance_band(a))
                 .then(cites(b).cmp(&cites(a)))
                 .then(year(b).cmp(&year(a)))
         }
@@ -5311,14 +5304,35 @@ impl OaCursor {
         }
     }
 
-    /// This round's pages: the current query's next page in each open order.
+    /// This round's pages: the current query's next page in each open order,
+    /// and every later query's first most-cited page, read once up front.
     fn slots(&self) -> Vec<(usize, OaSort, u32)> {
+        let mut out = self.own_slots();
+        if out.is_empty() {
+            return out;
+        }
+        out.extend(self.unread_citation_heads());
+        out
+    }
+
+    fn own_slots(&self) -> Vec<(usize, OaSort, u32)> {
         let Some(&q) = self.order.get(self.pos) else {
             return Vec::new();
         };
         [OaSort::Relevance, OaSort::Citations]
             .into_iter()
             .filter_map(|s| self.next.get(&(q, s)).map(|&p| (q, s, p)))
+            .collect()
+    }
+
+    /// Later queries whose first most-cited page is unread: a landmark the
+    /// chosen query's words miss can top another candidate's.
+    fn unread_citation_heads(&self) -> Vec<(usize, OaSort, u32)> {
+        self.order
+            .iter()
+            .skip(self.pos + 1)
+            .filter(|&&q| self.next.get(&(q, OaSort::Citations)) == Some(&1))
+            .map(|&q| (q, OaSort::Citations, 1))
             .collect()
     }
 
@@ -5343,7 +5357,7 @@ impl OaCursor {
     }
 
     fn advance(&mut self) {
-        while self.pos < self.order.len() && self.slots().is_empty() {
+        while self.pos < self.order.len() && self.own_slots().is_empty() {
             self.pos += 1;
         }
     }
@@ -5352,11 +5366,19 @@ impl OaCursor {
         self.pos >= self.order.len()
     }
 
-    /// Are the chosen query's citation-ordered pages still being read?
+    /// Are the chosen query's citation-ordered pages still being read, or
+    /// another query's first one unread?
     fn citation_pages_open(&self) -> bool {
-        self.order
+        let chosen = self
+            .order
             .first()
-            .is_some_and(|&q| self.next.contains_key(&(q, OaSort::Citations)))
+            .is_some_and(|&q| self.next.contains_key(&(q, OaSort::Citations)));
+        chosen
+            || self
+                .order
+                .iter()
+                .skip(self.pos.min(self.order.len()))
+                .any(|&q| self.next.get(&(q, OaSort::Citations)) == Some(&1))
     }
 }
 
@@ -5840,8 +5862,9 @@ struct NamedPaper {
     first_author: Option<String>,
 }
 
-/// Papers the planner may name per list run.
-const NAMED_PAPERS_MAX: usize = 8;
+/// Papers the planner may name per list run: each lookup is one or two
+/// billed searches, and a misremembered third.
+const NAMED_PAPERS_MAX: usize = 12;
 
 /// Code-built OpenAlex keyword candidates: anchors with the topic, the topic
 /// alone, the planner's search anchored. Duplicates and empties dropped.
@@ -6036,9 +6059,10 @@ fn scholarly_plan_prompt(request: &str, today: &str, list: bool) -> String {
          - publication_types: only when the request limits the kind of publication, the kinds \
          it allows among article, review, preprint, conference-paper, book-chapter (\"published \
          in peer-reviewed journals\" is [\"article\"]); else an empty list.\n\
-         - landmark_papers: up to 8 papers this request asks for that you know exist, each with \
-         its exact title, year and first author's surname (null when unsure); else an empty \
-         list. Each is looked up and checked.\n\
+         - landmark_papers: up to 12 papers this request asks for that you know exist, the most \
+         cited and foundational first (the papers that introduced the subject's best-known \
+         methods, constructions or results), each with its exact title, year and first author's \
+         surname (null when unsure); else an empty list. Each is looked up and checked.\n\
          - venues: only when the request limits papers to named journals or conferences, each \
          one's full name as a bibliographic index lists it (\"NeurIPS\" is \"Neural Information \
          Processing Systems\", \"ACL\" is \"Annual Meeting of the Association for Computational \
@@ -9153,6 +9177,11 @@ impl Scout {
             after_date: None,
         }));
         let filter = plan.list_filter();
+        tracing::info!(
+            named = ?plan.named_papers.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(),
+            queries = ?plan.openalex_queries,
+            "paper list plan"
+        );
         let mut cursor = OaCursor::new(plan.openalex_queries.len(), plan.openalex_pick);
         let mut run = PaperRun {
             contradicted_by: vec![0; mission.constraints.len()],
@@ -9839,6 +9868,44 @@ impl Scout {
             })
             .collect()
     }
+}
+
+/// The most-cited works a judgment left out, with why: a landmark missing from
+/// a list is otherwise invisible in the log.
+fn log_most_cited_rejections(
+    recs: &[(String, Record)],
+    contradicted: &HashSet<usize>,
+    off_topic: &HashSet<usize>,
+    wrong_kind: &HashSet<usize>,
+) {
+    let mut out: Vec<(u64, String)> = recs
+        .iter()
+        .enumerate()
+        .filter_map(|(r, (_, rec))| {
+            let why = if contradicted.contains(&r) {
+                "contradicted"
+            } else if off_topic.contains(&r) {
+                "off topic"
+            } else if wrong_kind.contains(&r) {
+                "wrong kind"
+            } else {
+                return None;
+            };
+            let cites = rec.get("citations").parse::<u64>().unwrap_or(0);
+            let title: String = rec.get("title").chars().take(80).collect();
+            let topic = rec.relevance.unwrap_or(0.0);
+            Some((
+                cites,
+                format!("{title} ({cites} cites, topic {topic:.2}, {why})"),
+            ))
+        })
+        .collect();
+    if out.is_empty() {
+        return;
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    let top: Vec<String> = out.into_iter().take(5).map(|(_, t)| t).collect();
+    tracing::info!(left_out = ?top, "most-cited works left out");
 }
 
 /// Records whose other fields are read from abstracts per round: one
@@ -13441,6 +13508,7 @@ impl Scout {
                 "work judged"
             );
         }
+        log_most_cited_rejections(recs, &contradicted, &off_topic, &wrong_kind);
         let mut idx = 0;
         recs.retain(|_| {
             let keep = !contradicted.contains(&idx)
@@ -24200,15 +24268,22 @@ mod tests {
             list_may_stop_on_target(3, true, false),
             "nothing left to search with"
         );
-        // The chosen query's citation order stays open until it closes.
+        // The chosen query's citation order stays open until it closes, and
+        // so does every other query's first most-cited page until read.
         let mut c = OaCursor::new(2, 1);
         assert!(c.citation_pages_open());
         c.record(1, OaSort::Citations, 1, OA_PER_PAGE as usize, 3);
+        c.record(0, OaSort::Citations, 1, OA_PER_PAGE as usize, 0);
         assert!(
             c.citation_pages_open(),
             "a full page with admissions reads on"
         );
         c.record(1, OaSort::Citations, 2, OA_PER_PAGE as usize, 0);
+        assert!(!c.citation_pages_open());
+        let mut c = OaCursor::new(2, 1);
+        c.record(1, OaSort::Citations, 1, OA_PER_PAGE as usize, 0);
+        assert!(c.citation_pages_open(), "query 0's most-cited page unread");
+        c.record(0, OaSort::Citations, 1, OA_PER_PAGE as usize, 2);
         assert!(!c.citation_pages_open());
         // L5's restated subject is nominated; L2's venue and dates never are.
         let l5 = "academic papers on difference-in-differences with staggered treatment \
@@ -24829,6 +24904,18 @@ mod tests {
     #[test]
     fn openalex_pages_are_read_in_both_orders_until_short_off_topic_or_capped() {
         let mut c = OaCursor::new(3, 1);
+        // Round 1 also reads every other query's most-cited page once.
+        assert_eq!(
+            c.slots(),
+            [
+                (1, OaSort::Relevance, 1),
+                (1, OaSort::Citations, 1),
+                (0, OaSort::Citations, 1),
+                (2, OaSort::Citations, 1),
+            ]
+        );
+        c.record(0, OaSort::Citations, 1, 25, 0);
+        c.record(2, OaSort::Citations, 1, 25, 5);
         assert_eq!(
             c.slots(),
             [(1, OaSort::Relevance, 1), (1, OaSort::Citations, 1)]
@@ -24839,10 +24926,8 @@ mod tests {
         assert_eq!(c.slots(), [(1, OaSort::Relevance, 2)]);
         // A short page ends the order, and the query gives way.
         c.record(1, OaSort::Relevance, 2, 12, 5);
-        assert_eq!(
-            c.slots(),
-            [(0, OaSort::Relevance, 1), (0, OaSort::Citations, 1)]
-        );
+        // Query 0's most-cited page was read up front and admitted nothing.
+        assert_eq!(c.slots(), [(0, OaSort::Relevance, 1)]);
         c.skip_query();
         assert_eq!(c.slots()[0].0, 2);
         for p in 1..=OA_MAX_PAGES {
@@ -24976,17 +25061,28 @@ mod tests {
             row("new", 0.99, "500", "2021"),
             row("bacon", 0.80, "10169", "2021"),
         ];
-        rank_records(&mut rs, &m, RecordOrder::Papers);
-        let names: Vec<&str> = rs.iter().map(|r| r.get("name")).collect();
-        // 0.75 and up is one band: citations, then the newer year, decide.
-        assert_eq!(names, ["bacon", "cited", "new", "old", "edge"]);
-        // Ranked by importance, every on-topic work competes on citations.
-        let mut m = m;
-        m.ranked_by_importance = true;
         rs.push(row("off", 0.3, "99999", "2020"));
         rank_records(&mut rs, &m, RecordOrder::Papers);
         let names: Vec<&str> = rs.iter().map(|r| r.get("name")).collect();
+        // Every on-topic work competes on citations, then the newer year: a
+        // much-cited 0.62 is never cut below rows that only read surer.
         assert_eq!(names, ["edge", "bacon", "cited", "new", "old", "off"]);
+        let mut m = m;
+        m.ranked_by_importance = true;
+        rank_records(&mut rs, &m, RecordOrder::Papers);
+        let names: Vec<&str> = rs.iter().map(|r| r.get("name")).collect();
+        assert_eq!(names, ["edge", "bacon", "cited", "new", "old", "off"]);
+        // The cut keeps the most-cited on-topic rows (L5: Callaway and Sant'Anna).
+        let mut m = mission_with("papers", &[], &["name"]);
+        m.target_count = Some(2);
+        let mut rows = vec![
+            row("preprint", 0.97, "3", "2026"),
+            row("callaway", 0.65, "12439", "2021"),
+            row("bacon", 0.94, "10169", "2021"),
+        ];
+        assert_eq!(cut_paper_list(&mut rows, &m), 3);
+        let names: Vec<&str> = rows.iter().map(|r| r.get("name")).collect();
+        assert_eq!(names, ["callaway", "bacon"]);
     }
 
     #[test]
