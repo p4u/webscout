@@ -1134,15 +1134,9 @@ pub struct Stats {
     /// Academic mode ran (see `Mission::academic`).
     #[serde(default)]
     pub academic: bool,
-    /// Sources or records matched to a bibliographic record, and records of a
-    /// paper list that matched none.
+    /// Sources or records matched to a bibliographic record.
     #[serde(default)]
     pub papers_resolved: usize,
-    #[serde(default)]
-    pub papers_unresolved: usize,
-    /// Records whose id resolved to a work with a different title.
-    #[serde(default)]
-    pub papers_mismatched: usize,
     /// Retracted papers left out of a paper list.
     #[serde(default)]
     pub retracted_excluded: usize,

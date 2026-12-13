@@ -4103,7 +4103,7 @@ const GAP_MARKERS: &[&str] = &[
     "none of the sources",
     "no source states",
     // TERM_CHECK_MISSING_NOTE's wording: C1x's sentence came back [unsupported].
-    "could not be consulted",
+    "literature index could not be consulted",
 ];
 
 /// A sentence that asserts nothing about the world: a lead-in ending in a
@@ -5157,6 +5157,29 @@ fn paper_list_target(asked: Option<usize>, default: usize) -> (Option<usize>, bo
         Some(n) => (Some(n), false),
         None => (Some(default), true),
     }
+}
+
+/// A paper list ranked complete rows first and cut to its target, implied or
+/// asked. Returns how many rows there were before the cut.
+fn cut_paper_list(records: &mut Vec<Record>, mission: &Mission) -> usize {
+    let found = records.len();
+    rank_records(records, mission, RecordOrder::Papers);
+    if let Some(t) = mission.target_count {
+        records.truncate(t);
+    }
+    found
+}
+
+/// The note an asked count leaves when more works qualified than it lists.
+fn cut_list_note(listed: usize, found: usize) -> Option<String> {
+    (found > listed).then(|| {
+        format!(
+            "Listed the {listed} paper{} asked for; {} more candidate work(s) were found and \
+             left out. Ask for more for a longer list.",
+            if listed == 1 { "" } else { "s" },
+            found - listed
+        )
+    })
 }
 
 /// The note an implied target leaves on the report.
@@ -6393,6 +6416,21 @@ impl Scout {
             report.notes.push(
                 "OpenAlex lookups by paper id were throttled this run (HTTP 429 after backing \
                  off); retraction status fell back to Crossref from then on."
+                    .into(),
+            );
+        }
+        if self.scholar.budget.crossref_off() {
+            report.notes.push(
+                "Crossref was not consulted for the rest of this run (throttled or failing); \
+                 retraction status came from OpenAlex alone, unknown where OpenAlex did not \
+                 answer."
+                    .into(),
+            );
+        }
+        if self.scholar.budget.ncbi_off() {
+            report.notes.push(
+                "NCBI was not consulted for the rest of this run (throttled or failing), so \
+                 PubMed and PMC sources OpenAlex did not resolve got no DOI from it."
                     .into(),
             );
         }
@@ -8698,6 +8736,21 @@ impl Scout {
 struct PaperCandidate {
     meta: PaperMeta,
     link: String,
+    /// `Some(is_retracted)`: an OpenAlex work whose Crossref check waits until
+    /// the list would admit it (`settle_retraction`).
+    retraction_pending: Option<Option<bool>>,
+}
+
+/// Retracted on what is known before Crossref is asked.
+fn known_retracted(c: &PaperCandidate) -> bool {
+    c.meta.retraction == Some(Retraction::Retracted) || c.retraction_pending == Some(Some(true))
+}
+
+/// Must a pending candidate's Crossref check run before Jev judges it? Only
+/// when the request wants retracted works (the status is then judged), or
+/// when no OpenAlex id ties the verdict back to its record.
+fn settle_before_judging(c: &PaperCandidate, wants_retracted: bool) -> bool {
+    c.retraction_pending.is_some() && (wants_retracted || c.meta.openalex_id.is_none())
 }
 
 /// A paper list's state across rounds.
@@ -8843,15 +8896,11 @@ impl Scout {
                     works.len(),
                     works.iter().filter_map(|w| w.openalex_id()).collect(),
                 ));
-                let done = futures::future::join_all(works.iter().map(|w| async move {
-                    let link = w.link().unwrap_or_default();
-                    (self.scholar.complete(&link, w).await, link)
-                }))
-                .await;
-                cands.extend(
-                    done.into_iter()
-                        .map(|(meta, link)| PaperCandidate { meta, link }),
-                );
+                cands.extend(works.iter().map(|w| PaperCandidate {
+                    meta: crate::scholar::work_meta(w),
+                    link: w.link().unwrap_or_default(),
+                    retraction_pending: Some(w.is_retracted),
+                }));
             }
             let mut routes: Vec<(String, crate::scholar::PaperRoute, String)> = Vec::new();
             for h in web.iter().flat_map(|(_, hits)| hits) {
@@ -8894,7 +8943,11 @@ impl Scout {
                     crate::scholar::Named::Found(meta) => {
                         named_found += 1;
                         let link = meta.landing_url.clone().unwrap_or_default();
-                        cands.push(PaperCandidate { meta: *meta, link });
+                        cands.push(PaperCandidate {
+                            meta: *meta,
+                            link,
+                            retraction_pending: None,
+                        });
                     }
                     crate::scholar::Named::Missing => {
                         tracing::info!(title = %p.title, year = ?p.year, author = ?p.first_author, "named paper not found");
@@ -8913,6 +8966,7 @@ impl Scout {
                     cands.push(PaperCandidate {
                         meta,
                         link: url.clone(),
+                        retraction_pending: None,
                     });
                 }
             }
@@ -8959,7 +9013,11 @@ impl Scout {
                 let versions: Vec<PaperCandidate> = found
                     .into_iter()
                     .flatten()
-                    .map(|(meta, link)| PaperCandidate { meta, link })
+                    .map(|(meta, link)| PaperCandidate {
+                        meta,
+                        link,
+                        retraction_pending: None,
+                    })
                     .collect();
                 tracing::info!(
                     asked = unpublished.len(),
@@ -9141,15 +9199,16 @@ impl Scout {
         let judged = run.judged;
         let mut records: Vec<Record> = run.store.into_values().collect();
         let complete_final = records.iter().filter(|r| is_complete(r, mission)).count();
-        rank_records(&mut records, mission, RecordOrder::Papers);
         report.notes.push(paper_stop_note(stop));
         if let Some(note) = named_papers_note(&named_missing, &named_todo) {
             report.notes.push(note);
         }
         report.stats.named_papers_missing = named_missing;
-        if implied_target && let Some(t) = mission.target_count {
-            records.truncate(t);
+        let found_total = cut_paper_list(&mut records, mission);
+        if implied_target {
             report.notes.push(implied_target_note(records.len()));
+        } else if let Some(note) = cut_list_note(records.len(), found_total) {
+            report.notes.push(note);
         }
         let complete_listed = records.iter().filter(|r| is_complete(r, mission)).count();
         for (j, n) in run.contradicted_by.iter().enumerate() {
@@ -9203,9 +9262,9 @@ impl Scout {
             (mission.target_count, report.outcome, implied_target)
         {
             report.notes.push(format!(
-                "Asked for {target}; {complete_final} of the {} found meet every requirement. \
-                 The other rows are listed with their status (what is missing or unverified).",
-                records.len()
+                "Asked for {target}; {complete_final} of the {found_total} found meet every \
+                 requirement. The other rows are listed with their status (what is missing or \
+                 unverified)."
             ));
         }
         report.stats.records_found = records.len();
@@ -9216,7 +9275,8 @@ impl Scout {
 
     /// Candidate works into the list, one judgment per paper: non-publications,
     /// out-of-date and retracted works leave before any ask, then the metadata
-    /// screen and Jev's judgment. Returns (admitted, contradicted, off topic).
+    /// screen and Jev's judgment; Crossref is asked only for the works that
+    /// pass. Returns (admitted, contradicted, off topic).
     async fn admit_candidates(
         &self,
         mission: &Mission,
@@ -9246,12 +9306,29 @@ impl Scout {
                 run.out_of_dates += 1;
                 continue;
             }
-            if !mission.wants_retracted && c.meta.retraction == Some(Retraction::Retracted) {
+            if !mission.wants_retracted && known_retracted(&c) {
                 report.stats.retracted_excluded += 1;
                 continue;
             }
             fresh.push(c);
         }
+        let wants_retracted = mission.wants_retracted;
+        let fresh: Vec<PaperCandidate> =
+            futures::future::join_all(fresh.into_iter().map(|c| async move {
+                if settle_before_judging(&c, wants_retracted) {
+                    self.settle_retraction(c).await
+                } else {
+                    c
+                }
+            }))
+            .await;
+        let pending: HashMap<String, (String, Option<bool>)> = fresh
+            .iter()
+            .filter_map(|c| {
+                let oa = c.retraction_pending?;
+                Some((c.meta.openalex_id.clone()?, (c.link.clone(), oa)))
+            })
+            .collect();
         let metas: Vec<PaperMeta> = fresh.iter().map(|c| c.meta.clone()).collect();
         let passed = self.screen_metadata(&metas).await;
         let mut recs: Vec<(String, Record)> = Vec::new();
@@ -9289,6 +9366,38 @@ impl Scout {
         }
         report.stats.excluded_contradicted += contradicted;
         report.stats.off_topic_papers += off_topic;
+        let asks: Vec<(usize, String, PaperMeta, Option<bool>)> = recs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, r))| {
+                let meta = r.paper.clone()?;
+                let (link, oa) = pending.get(meta.openalex_id.as_ref()?)?;
+                Some((i, link.clone(), meta, *oa))
+            })
+            .collect();
+        let settled = self
+            .timed(
+                "3d paper retraction",
+                futures::future::join_all(asks.into_iter().map(|(i, link, meta, oa)| async move {
+                    (i, self.scholar.complete_meta(&link, meta, oa).await)
+                })),
+            )
+            .await;
+        for (i, meta) in settled {
+            let rec = &mut recs[i].1;
+            let link = rec.get("link").to_string();
+            if let Some(p) = rec.paper.as_mut() {
+                p.retraction = meta.retraction;
+                p.label = crate::scholar::source_label(Some(p), &link);
+            }
+        }
+        if !mission.wants_retracted {
+            let before = recs.len();
+            recs.retain(|(_, r)| {
+                r.paper.as_ref().and_then(|p| p.retraction) != Some(Retraction::Retracted)
+            });
+            report.stats.retracted_excluded += before - recs.len();
+        }
         report.stats.papers_resolved += recs.len();
         let admitted = recs.len();
         for (key, rec) in recs {
@@ -9298,6 +9407,18 @@ impl Scout {
             admit_paper(&mut run.store, key, rec);
         }
         (admitted, contradicted, off_topic)
+    }
+
+    /// A candidate's retraction status, asked now (`Scholar::complete_meta`).
+    async fn settle_retraction(&self, c: PaperCandidate) -> PaperCandidate {
+        match c.retraction_pending {
+            Some(oa) => PaperCandidate {
+                meta: self.scholar.complete_meta(&c.link, c.meta, oa).await,
+                link: c.link,
+                retraction_pending: None,
+            },
+            None => c,
+        }
     }
 
     /// A paper list's other requested fields ("main finding") from the work's
@@ -12623,7 +12744,8 @@ impl Scout {
     }
 
     /// The term check: how many OpenAlex works and pages read contain the
-    /// request's quoted phrase, as one screened evidence passage.
+    /// request's quoted phrase, as one code-built evidence passage whose
+    /// titles alone are screened (`term_check_passage`).
     async fn term_check(
         &self,
         mission: &Mission,
@@ -15145,11 +15267,10 @@ pub(crate) fn record_status(record: &Record, mission: &Mission) -> String {
     }
     let mut parts: Vec<String> = Vec::new();
     if mission.paper_list {
-        match record.paper.as_ref().map(|p| p.retraction) {
-            None => parts.push("not found in OpenAlex".into()),
-            Some(Some(Retraction::Unknown)) => parts.push("retraction status unknown".into()),
-            Some(Some(Retraction::Retracted)) => parts.push("retracted".into()),
-            Some(_) => {}
+        match record.paper.as_ref().and_then(|p| p.retraction) {
+            Some(Retraction::Unknown) => parts.push("retraction status unknown".into()),
+            Some(Retraction::Retracted) => parts.push("retracted".into()),
+            _ => {}
         }
         if record.topic_unverified {
             parts.push("topic unverified".into());
@@ -22774,6 +22895,10 @@ mod tests {
                          whether the term is attested remains unsettled.";
         assert!(answer_admits_a_gap(unchecked));
         assert!(is_meta_claim(unchecked));
+        // Only the term check's wording is a gap; a non-academic sentence is not.
+        assert!(!answer_admits_a_gap(
+            "The registry could not be consulted online before 2019 [1]."
+        ));
         assert!(!answer_admits_a_gap(
             "The profile is as follows:\n*   **Members:** 24,000 [2]."
         ));
@@ -24009,6 +24134,82 @@ mod tests {
     }
 
     #[test]
+    fn an_asked_count_caps_the_paper_list_complete_rows_first() {
+        let mut m = mission_with("FHE papers", &[], &["title"]);
+        m.fields = fold_paper_fields(&m.fields);
+        m.entity_field = "title".into();
+        m.paper_list = true;
+        m.target_count = Some(2);
+        let row = |title: &str, cites: u64, status: Option<Retraction>| {
+            let meta = PaperMeta {
+                title: title.into(),
+                authors: vec!["Gentry".into()],
+                year: Some(2009),
+                venue: Some("STOC".into()),
+                doi: Some(format!("10.1/{title}")),
+                cited_by: Some(cites),
+                retraction: status,
+                ..Default::default()
+            };
+            let mut rec = Record::default();
+            fill_paper_record(&mut rec, &meta, "");
+            rec
+        };
+        // The incomplete row has the most citations; complete rows still lead.
+        let mut records = vec![
+            row("a", 10, Some(Retraction::Clear)),
+            row("b", 900, Some(Retraction::Unknown)),
+            row("c", 50, Some(Retraction::Clear)),
+            row("d", 20, Some(Retraction::Clear)),
+        ];
+        assert_eq!(cut_paper_list(&mut records, &m), 4);
+        let titles: Vec<&str> = records.iter().map(|r| r.get("title")).collect();
+        assert_eq!(titles, ["c", "d"]);
+        // Fewer complete rows than asked: the incomplete ones fill the cut after them.
+        m.target_count = Some(3);
+        let mut records = vec![
+            row("a", 10, Some(Retraction::Clear)),
+            row("b", 900, Some(Retraction::Unknown)),
+            row("e", 5, Some(Retraction::Unknown)),
+        ];
+        cut_paper_list(&mut records, &m);
+        let titles: Vec<&str> = records.iter().map(|r| r.get("title")).collect();
+        assert_eq!(titles, ["a", "b", "e"]);
+        assert_eq!(cut_list_note(10, 10), None);
+        assert_eq!(
+            cut_list_note(10, 25).as_deref(),
+            Some(
+                "Listed the 10 papers asked for; 15 more candidate work(s) were found and left \
+                 out. Ask for more for a longer list."
+            )
+        );
+    }
+
+    #[test]
+    fn crossref_waits_until_a_listed_work_would_be_admitted() {
+        let cand = |id: Option<&str>, pending: Option<Option<bool>>| PaperCandidate {
+            meta: PaperMeta {
+                openalex_id: id.map(str::to_string),
+                ..Default::default()
+            },
+            link: String::new(),
+            retraction_pending: pending,
+        };
+        // An OpenAlex work is asked after the judgment, unless retracted works
+        // are wanted (their status is judged) or no id ties the verdict back.
+        assert!(!settle_before_judging(&cand(Some("W1"), Some(None)), false));
+        assert!(settle_before_judging(&cand(Some("W1"), Some(None)), true));
+        assert!(settle_before_judging(&cand(None, Some(Some(false))), false));
+        assert!(!settle_before_judging(&cand(None, None), true));
+        // OpenAlex's own flag drops a work before any Crossref call.
+        assert!(known_retracted(&cand(Some("W1"), Some(Some(true)))));
+        assert!(!known_retracted(&cand(Some("W1"), Some(None))));
+        let mut settled = cand(Some("W1"), None);
+        settled.meta.retraction = Some(Retraction::Retracted);
+        assert!(known_retracted(&settled));
+    }
+
+    #[test]
     fn openalex_pages_are_read_in_both_orders_until_short_off_topic_or_capped() {
         let mut c = OaCursor::new(3, 1);
         assert_eq!(
@@ -24081,7 +24282,6 @@ mod tests {
         let mut rec = Record::default();
         rec.fields.insert("title".into(), "Pinocchio".into());
         assert!(!is_complete(&rec, &m));
-        assert!(record_status(&rec, &m).starts_with("not found in OpenAlex"));
         fill_paper_record(&mut rec, &meta, "");
         assert!(is_complete(&rec, &m), "{}", record_status(&rec, &m));
         rec.paper.as_mut().unwrap().retraction = Some(Retraction::Unknown);

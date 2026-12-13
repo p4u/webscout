@@ -189,9 +189,26 @@ pub fn ids_from_url(url: &str) -> PaperIds {
     }
     if ids.arxiv.is_none() {
         let query = u.query().map(percent_decode).unwrap_or_default();
-        ids.doi = doi_in(&path).or_else(|| doi_in(&query));
+        ids.doi = doi_in(&path)
+            .or_else(|| doi_in(&query))
+            .or_else(|| acl_doi_url(url).and_then(|d| doi_in(&d)))
+            .or_else(|| nature_doi(&host, &path));
     }
     ids
+}
+
+/// A nature.com article's DOI, `10.1038/<id>`, which its url carries.
+fn nature_doi(host: &str, path: &str) -> Option<String> {
+    static NATURE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if host != "nature.com" {
+        return None;
+    }
+    let c = re(
+        r"^/articles/([A-Za-z0-9][A-Za-z0-9.-]*?)(?:\.pdf)?/?$",
+        &NATURE,
+    )
+    .captures(path)?;
+    Some(format!("10.1038/{}", c[1].to_ascii_lowercase()))
 }
 
 /// A DOI in a url path or query: cut at the first `/suppl`, `/full`, `/pdf`,
@@ -346,13 +363,13 @@ pub enum PaperRoute {
 /// DOI), else the title on a core scholarly host; `None` for any other page,
 /// whose text is never extracted on a paper list.
 pub fn paper_route(url: &str) -> Option<PaperRoute> {
+    if let Some(doi) = acl_doi_url(url) {
+        return Some(PaperRoute::Id(doi));
+    }
     if ids_from_url(url).any() {
         return Some(PaperRoute::Id(
             canonical_arxiv_url(url).unwrap_or_else(|| url.to_string()),
         ));
-    }
-    if let Some(doi) = acl_doi_url(url) {
-        return Some(PaperRoute::Id(doi));
     }
     let host = host_of(url);
     ACADEMIC_CORE_DOMAINS
@@ -1131,6 +1148,17 @@ pub fn source_label(meta: Option<&PaperMeta>, url: &str) -> String {
     parts.join("; ")
 }
 
+/// Crossref can only add a retraction OpenAlex did not report.
+fn crossref_needed(openalex: Option<bool>) -> bool {
+    openalex != Some(true)
+}
+
+/// A paper for retraction purposes: an OpenAlex work, or a retraction flag,
+/// counts even without a DOI, arXiv id or PMID.
+fn counts_as_paper(url: &str, meta: &PaperMeta, openalex: Option<bool>) -> bool {
+    openalex == Some(true) || meta.openalex_id.is_some() || is_paper_source(url, Some(meta))
+}
+
 /// Is this a paper for retraction purposes: an id in its url or its work?
 pub fn is_paper_source(url: &str, meta: Option<&PaperMeta>) -> bool {
     ids_from_url(url).any()
@@ -1415,6 +1443,11 @@ pub struct OpenAlexBudget {
     /// 429s answered to this run (any scholarly service) and the waits they cost.
     throttles: AtomicUsize,
     backoff_ms: AtomicU64,
+    /// Crossref's and NCBI's breakers and their failed calls in a row.
+    crossref_off: AtomicBool,
+    ncbi_off: AtomicBool,
+    crossref_fails: AtomicUsize,
+    ncbi_fails: AtomicUsize,
 }
 
 impl OpenAlexBudget {
@@ -1497,6 +1530,63 @@ impl OpenAlexBudget {
 
     pub fn searches(&self) -> usize {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// Crossref's breaker opened this run: retraction comes from OpenAlex alone.
+    pub fn crossref_off(&self) -> bool {
+        self.crossref_off.load(Ordering::Relaxed)
+    }
+
+    /// NCBI's breaker opened this run: PubMed/PMC urls get no DOI from it.
+    pub fn ncbi_off(&self) -> bool {
+        self.ncbi_off.load(Ordering::Relaxed)
+    }
+
+    fn service_breaker(&self, api: Api) -> Option<(&AtomicBool, &AtomicUsize)> {
+        match api {
+            Api::Crossref => Some((&self.crossref_off, &self.crossref_fails)),
+            Api::Ncbi => Some((&self.ncbi_off, &self.ncbi_fails)),
+            Api::OpenAlexSearch | Api::OpenAlexLookup => None,
+        }
+    }
+
+    /// Is the call kind's breaker open for this run?
+    fn is_open(&self, api: Api) -> bool {
+        match api {
+            Api::OpenAlexSearch => self.search_throttled(),
+            Api::OpenAlexLookup => self.lookup_throttled(),
+            _ => self
+                .service_breaker(api)
+                .is_some_and(|(off, _)| off.load(Ordering::Relaxed)),
+        }
+    }
+
+    /// A run of 429s: open the call kind's breaker.
+    fn trip(&self, api: Api) {
+        match api {
+            Api::OpenAlexSearch => self.trip_search(),
+            Api::OpenAlexLookup => self.trip_lookup(),
+            _ => {
+                if let Some((off, _)) = self.service_breaker(api)
+                    && !off.swap(true, Ordering::Relaxed)
+                {
+                    tracing::warn!(?api, "scholarly service unavailable; continuing without it");
+                }
+            }
+        }
+    }
+
+    /// One answered (a 404 included) or failed Crossref/NCBI call: failures in
+    /// a row open its breaker at `SERVICE_FAILURES`, an answer resets the run.
+    fn note_call(&self, api: Api, failed: bool) {
+        let Some((_, fails)) = self.service_breaker(api) else {
+            return;
+        };
+        if !failed {
+            fails.store(0, Ordering::Relaxed);
+        } else if fails.fetch_add(1, Ordering::Relaxed) + 1 >= SERVICE_FAILURES {
+            self.trip(api);
+        }
     }
 
     pub fn note_throttle(&self) {
@@ -1608,20 +1698,25 @@ impl Gate {
         }
     }
 
-    /// Wait for this request's turn; a pause set while waiting is honoured.
+    /// Wait for this request's turn. A pause set while waiting books the
+    /// request again behind it, so the queue does not wake at its end at once.
     async fn turn(&self) {
-        let wait = self
-            .bucket
-            .lock()
-            .map(|mut b| b.reserve(std::time::Instant::now()))
-            .unwrap_or_default();
-        tokio::time::sleep(wait).await;
-        let more = self
-            .bucket
-            .lock()
-            .map(|b| b.paused_for(std::time::Instant::now()))
-            .unwrap_or_default();
-        tokio::time::sleep(more).await;
+        loop {
+            let wait = self
+                .bucket
+                .lock()
+                .map(|mut b| b.reserve(std::time::Instant::now()))
+                .unwrap_or_default();
+            tokio::time::sleep(wait).await;
+            let paused = self
+                .bucket
+                .lock()
+                .map(|b| b.paused_for(std::time::Instant::now()))
+                .unwrap_or_default();
+            if paused.is_zero() {
+                return;
+            }
+        }
     }
 
     fn pause(&self, d: Duration) {
@@ -1642,6 +1737,15 @@ static CROSSREF: std::sync::LazyLock<Gate> =
     std::sync::LazyLock::new(|| Gate::new(1.0 / CROSSREF_GAP.as_secs_f64(), 1.0, true));
 static NCBI: std::sync::LazyLock<Gate> =
     std::sync::LazyLock::new(|| Gate::new(1.0 / NCBI_GAP.as_secs_f64(), 1.0, true));
+/// arXiv's API asks for one request every 3 s.
+static ARXIV: std::sync::LazyLock<Gate> =
+    std::sync::LazyLock::new(|| Gate::new(1.0 / 3.0, 1.0, true));
+
+/// A serial service's whole call, its queue included: one request in flight
+/// for the whole server, so a slow service would otherwise hold every later one.
+const SERIAL_CALL_DEADLINE: Duration = Duration::from_secs(15);
+/// Failed Crossref or NCBI calls in a row before the run stops asking it.
+const SERVICE_FAILURES: usize = 3;
 
 /// 429s in a row on one request before its breaker opens: with waits capped
 /// at `THROTTLE_WAIT_MAX`, three waits cover the 30 s `retryAfter` measured
@@ -1680,7 +1784,7 @@ fn on_throttle(
         .filter(|s| s.is_finite() && *s >= 0.0)
         .unwrap_or(1.0)
         .max(0.25);
-    OnThrottle::Retry(Duration::from_secs_f64(secs).min(THROTTLE_WAIT_MAX) + jitter)
+    OnThrottle::Retry(Duration::from_secs_f64(secs.min(THROTTLE_WAIT_MAX.as_secs_f64())) + jitter)
 }
 
 /// `retryAfter` and `reason` of a 429: the body's fields, else the header.
@@ -1826,8 +1930,8 @@ impl Scholar {
     }
 
     /// GET a JSON body through the service's gate. A 429 pauses the gate for
-    /// every run and is retried (`on_throttle`); only a `Trip` opens the call
-    /// kind's breaker for this run. Any other failure is `None` for this call.
+    /// every run and is retried (`on_throttle`); a `Trip` or a run of failures
+    /// (`OpenAlexBudget::note_call`) opens the call kind's breaker for this run.
     async fn get_json(
         &self,
         url: &str,
@@ -1844,28 +1948,47 @@ impl Scholar {
         timeout: Duration,
         api: Api,
     ) -> Result<(Value, Option<f64>), Refusal> {
-        match api {
-            Api::OpenAlexSearch if self.budget.search_throttled() => return Err(Refusal::Other),
-            Api::OpenAlexLookup if self.budget.lookup_throttled() => return Err(Refusal::Other),
-            _ => {}
+        if self.budget.is_open(api) {
+            return Err(Refusal::Other);
         }
-        let gate = self.gate(api);
-        let _permit = match api {
-            Api::OpenAlexSearch | Api::OpenAlexLookup => {
-                Some(self.sem.acquire().await.map_err(|_| Refusal::Other)?)
+        match api {
+            Api::Crossref | Api::Ncbi => {
+                tokio::time::timeout(SERIAL_CALL_DEADLINE, self.fetch_attempts(url, timeout, api))
+                    .await
+                    .unwrap_or_else(|_| {
+                        tracing::debug!(?api, "scholarly request past its deadline");
+                        Err(Refusal::Other)
+                    })
             }
-            _ => None,
-        };
-        let _serial = match &gate.serial {
-            Some(m) => Some(m.lock().await),
-            None => None,
-        };
+            Api::OpenAlexSearch | Api::OpenAlexLookup => {
+                let _permit = self.sem.acquire().await.map_err(|_| Refusal::Other)?;
+                self.fetch_attempts(url, timeout, api).await
+            }
+        }
+    }
+
+    async fn fetch_attempts(
+        &self,
+        url: &str,
+        timeout: Duration,
+        api: Api,
+    ) -> Result<(Value, Option<f64>), Refusal> {
+        let gate = self.gate(api);
         for strike in 1u32.. {
+            // Per attempt, so a 429's backoff does not hold the one slot.
+            let _serial = match &gate.serial {
+                Some(m) => Some(m.lock().await),
+                None => None,
+            };
+            if self.budget.is_open(api) {
+                return Err(Refusal::Other);
+            }
             gate.turn().await;
             let resp = match self.http.get(url).timeout(timeout).send().await {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::debug!(error = %e.without_url(), "scholarly request failed");
+                    self.budget.note_call(api, true);
                     return Err(Refusal::Other);
                 }
             };
@@ -1902,26 +2025,28 @@ impl Scholar {
                             ?reason,
                             "scholarly request throttled; giving up"
                         );
-                        match api {
-                            Api::OpenAlexSearch => self.budget.trip_search(),
-                            Api::OpenAlexLookup => self.budget.trip_lookup(),
-                            _ => {}
-                        }
+                        self.budget.trip(api);
                         return Err(Refusal::Other);
                     }
                 }
             }
             if status.as_u16() == 404 {
+                self.budget.note_call(api, false);
                 return Err(Refusal::NotFound);
             }
             if !status.is_success() {
                 tracing::debug!(status = status.as_u16(), "scholarly request refused");
+                self.budget.note_call(api, true);
                 return Err(Refusal::Other);
             }
-            let body = resp.text().await.map_err(|_| Refusal::Other)?;
-            return serde_json::from_str(&body)
-                .map(|v| (v, cost))
-                .map_err(|_| Refusal::Other);
+            let parsed = match resp.text().await {
+                Ok(body) => serde_json::from_str(&body)
+                    .map(|v| (v, cost))
+                    .map_err(|_| Refusal::Other),
+                Err(_) => Err(Refusal::Other),
+            };
+            self.budget.note_call(api, parsed.is_err());
+            return parsed;
         }
         Err(Refusal::Other)
     }
@@ -2079,19 +2204,29 @@ impl Scholar {
     }
 
     async fn arxiv(&self, id: &str) -> Option<PaperMeta> {
-        let _permit = self.sem.acquire().await.ok()?;
         let url = format!("https://export.arxiv.org/api/query?id_list={id}");
-        let resp = self
-            .http
-            .get(&url)
-            .timeout(LOOKUP_TIMEOUT)
-            .send()
+        let call = async {
+            let _serial = match &ARXIV.serial {
+                Some(m) => Some(m.lock().await),
+                None => None,
+            };
+            ARXIV.turn().await;
+            let resp = self
+                .http
+                .get(&url)
+                .timeout(LOOKUP_TIMEOUT)
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            parse_arxiv_atom(&resp.text().await.ok()?)
+        };
+        tokio::time::timeout(SERIAL_CALL_DEADLINE, call)
             .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        parse_arxiv_atom(&resp.text().await.ok()?)
+            .ok()
+            .flatten()
     }
 
     /// Metadata already known for a url or a work id.
@@ -2126,7 +2261,7 @@ impl Scholar {
     }
 
     /// Fill the retraction status: OpenAlex `is_retracted` and, for a DOI,
-    /// Crossref, both asked.
+    /// Crossref, asked unless OpenAlex already reports the retraction.
     async fn with_retraction(
         &self,
         mut meta: PaperMeta,
@@ -2134,10 +2269,11 @@ impl Scholar {
         url: &str,
     ) -> PaperMeta {
         let crossref = match &meta.doi {
-            Some(d) => self.crossref_retracted(d).await,
-            None => None,
+            Some(d) if crossref_needed(openalex) => self.crossref_retracted(d).await,
+            _ => None,
         };
-        meta.retraction = retraction_status(is_paper_source(url, Some(&meta)), openalex, crossref);
+        let is_paper = counts_as_paper(url, &meta, openalex);
+        meta.retraction = retraction_status(is_paper, openalex, crossref);
         meta
     }
 
@@ -2295,9 +2431,18 @@ impl Scholar {
 
     /// A work's metadata with its retraction status, for discovery and lists.
     pub async fn complete(&self, url: &str, w: &Work) -> PaperMeta {
-        let meta = self
-            .with_retraction(work_meta(w), w.is_retracted, url)
-            .await;
+        self.complete_meta(url, work_meta(w), w.is_retracted).await
+    }
+
+    /// `complete` for a work kept as `work_meta` until a list admitted it;
+    /// `openalex` is the work's `is_retracted`.
+    pub async fn complete_meta(
+        &self,
+        url: &str,
+        meta: PaperMeta,
+        openalex: Option<bool>,
+    ) -> PaperMeta {
+        let meta = self.with_retraction(meta, openalex, url).await;
         self.keep(url, meta)
     }
 
@@ -2680,9 +2825,31 @@ mod tests {
                 "https://link.springer.com/content/pdf/10.1007/978-3-662-49896-5_11.pdf",
                 "10.1007/978-3-662-49896-5_11",
             ),
+            // Derived from the url: ACL Anthology ids and nature.com articles.
+            (
+                "https://aclanthology.org/2020.acl-main.703/",
+                "10.18653/v1/2020.acl-main.703",
+            ),
+            (
+                "https://aclanthology.org/N19-1423.pdf",
+                "10.18653/v1/n19-1423",
+            ),
+            (
+                "https://www.nature.com/articles/nature14539",
+                "10.1038/nature14539",
+            ),
+            (
+                "https://www.nature.com/articles/s41586-021-03819-2.pdf",
+                "10.1038/s41586-021-03819-2",
+            ),
         ] {
             assert_eq!(ids_from_url(u).doi.as_deref(), Some(want), "{u}");
         }
+        assert_eq!(ids_from_url("https://www.nature.com/nature/").doi, None);
+        assert_eq!(
+            ids_from_url("https://aclanthology.org/venues/acl/").doi,
+            None
+        );
     }
 
     #[test]
@@ -3343,6 +3510,72 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_set_while_waiting_rebooks_the_queue_spaced() {
+        let t0 = std::time::Instant::now();
+        let ms = |d: Duration| d.as_millis();
+        let mut b = Bucket::new(10.0, 2.0);
+        // Two requests booked at once, then a 429 pauses the gate for 2 s:
+        // each books again behind it, 100 ms apart, instead of waking together.
+        assert_eq!(ms(b.reserve(t0)), 0);
+        assert_eq!(ms(b.reserve(t0)), 0);
+        b.pause_until(t0 + Duration::from_secs(2));
+        assert_eq!(ms(b.paused_for(t0)), 2000);
+        assert_eq!(ms(b.reserve(t0)), 2100);
+        assert_eq!(ms(b.reserve(t0)), 2200);
+    }
+
+    #[test]
+    fn crossref_and_ncbi_breakers_open_on_failures_in_a_row_or_a_trip() {
+        let b = OpenAlexBudget::default();
+        b.note_call(Api::Crossref, true);
+        b.note_call(Api::Crossref, true);
+        // An answer (a 404 included) resets the run of failures.
+        b.note_call(Api::Crossref, false);
+        b.note_call(Api::Crossref, true);
+        b.note_call(Api::Crossref, true);
+        assert!(!b.crossref_off() && !b.is_open(Api::Crossref));
+        b.note_call(Api::Crossref, true);
+        assert!(b.crossref_off() && b.is_open(Api::Crossref));
+        // One service's breaker opens nothing else.
+        assert!(!b.ncbi_off() && !b.is_open(Api::OpenAlexLookup) && !b.throttled());
+        b.trip(Api::Ncbi);
+        assert!(b.ncbi_off() && b.is_open(Api::Ncbi));
+        // OpenAlex's failures are not counted; its 429 run trips its own breaker.
+        for _ in 0..5 {
+            b.note_call(Api::OpenAlexLookup, true);
+        }
+        assert!(!b.lookup_throttled());
+        b.trip(Api::OpenAlexSearch);
+        assert!(b.is_open(Api::OpenAlexSearch) && !b.is_open(Api::OpenAlexLookup));
+    }
+
+    #[test]
+    fn crossref_is_asked_only_when_its_verdict_can_change_the_status() {
+        assert!(!crossref_needed(Some(true)));
+        assert!(crossref_needed(Some(false)));
+        assert!(crossref_needed(None));
+        // An OpenAlex work without DOI, arXiv id or PMID is still a paper.
+        let bare = PaperMeta {
+            openalex_id: Some("W1".into()),
+            ..Default::default()
+        };
+        assert!(counts_as_paper("https://example.org/x", &bare, None));
+        assert_eq!(
+            retraction_status(
+                counts_as_paper("https://example.org/x", &PaperMeta::default(), Some(true)),
+                Some(true),
+                None
+            ),
+            Some(Retraction::Retracted)
+        );
+        assert!(!counts_as_paper(
+            "https://example.org/x",
+            &PaperMeta::default(),
+            None
+        ));
+    }
+
+    #[test]
     fn a_429_waits_and_retries_until_the_strikes_run_out() {
         let j = Duration::from_millis(7);
         let secs = |o: OnThrottle| match o {
@@ -3365,6 +3598,8 @@ mod tests {
             OnThrottle::Trip
         );
         assert_eq!(secs(on_throttle(1, Some(f64::NAN), None, j)), Some(1007));
+        // A huge `retryAfter` is capped before the conversion, which would panic.
+        assert_eq!(secs(on_throttle(1, Some(1e300), None, j)), Some(10_007));
         // The body's fields win over the header.
         let body =
             r#"{"error":"Rate limit exceeded","reason":"requests_per_second","retryAfter":0.5}"#;
