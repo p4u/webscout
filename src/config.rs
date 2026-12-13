@@ -591,6 +591,11 @@ pub struct Tunables {
     /// that way); off is the strict mode.
     pub allow_estimates: bool,
 
+    /// Lists with a target and a hard criterion: enrichment works on this
+    /// many rows per target item at a time (`criterion_focus`), finishing
+    /// website and deciding field for them before spreading; 0 turns it off.
+    pub criterion_focus: usize,
+
     /// Minimum Jev probability that a generated query would name entities
     /// matching the anchors and filters, before we bother searching it. P4:
     /// spending a search on a query Jev says would be about the wrong topic
@@ -741,6 +746,7 @@ impl Default for Tunables {
             research_plan: true,
             type_check: true,
             allow_estimates: true,
+            criterion_focus: 2,
 
             search_lane_timeout: Duration::from_secs(20),
             search_cache: true,
