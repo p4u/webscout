@@ -398,10 +398,10 @@ struct Cli {
     #[arg(long)]
     no_plan: bool,
 
-    /// Turn off the check that each list item is of the requested type (the
-    /// API's `type_check: false`).
+    /// Check that each list item is of the requested type (the API's
+    /// `type_check: true`); off by default.
     #[arg(long)]
-    no_type_check: bool,
+    type_check: bool,
 
     /// Count only stated values toward the target, never labelled estimates
     /// (the API's `allow_estimates: false`).
@@ -583,8 +583,8 @@ async fn run(cli: Cli) -> Result<i32> {
     if cli.no_plan {
         tune.research_plan = false;
     }
-    if cli.no_type_check {
-        tune.type_check = false;
+    if cli.type_check {
+        tune.type_check = true;
     }
     if cli.no_estimates {
         tune.allow_estimates = false;

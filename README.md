@@ -951,7 +951,7 @@ question* is being asked rather than compromising between them.
 | `--no-follow` | off | Skip the link-following phase; use only search results. Useful for narrow, cost-bounded runs. |
 | `--no-enrich` | off | Skip enrichment; output only what listing pages directly stated. |
 | `--no-plan` | off | Skip the research plan; hand all query generation to the LLM planner. |
-| `--no-type-check` | off | Do not check that each item is of the requested type (the API's `type_check: false`). |
+| `--type-check` | off | Check that each item is of the requested type (the API's `type_check: true`). Off by default: measured 2026-12-13 it cost q81 88% and q102 23% of their complete rows. |
 | `--no-estimates` | off | Count only stated values toward the target, never labelled estimates (`allow_estimates: false`). |
 | `--fields a,b,c` | off | Fix the result's field names (snake_case, at most 20), like the API's `fields`. |
 | `--planner-model MODEL` | writer model | Use a separate model for research plan, parse, re-aim and query writing. Same endpoint / key as the writer model. |
@@ -1651,8 +1651,8 @@ line; a long legal document among them is read past the chunk cap the same way.
 - **Type.** Each item is checked to be of the kind asked for (`is one of the
   professional colleges`), on the listing page, like any criterion: a petition page
   put 245 signatories on a list of colleges. A contradicted type drops the row
-  (`stats.type_excluded`). Turn it off with `type_check: false` when the pages never
-  say what their items are.
+  (`stats.type_excluded`). Off by default (`type_check: true` turns it on): on q81 and
+  q102 it cost 88% and 23% of complete rows (2026-12-13).
 - **The deciding fact first.** For a criterion no listing states ("will hold
   elections in 2027"), Jev names the field that settles it; until a row meets it,
   only that field and the row's website are looked up, the field on the row's own

@@ -134,7 +134,7 @@ What changes in the result:
 | `no_search_cache` | true / false | Ignore search results cached in the last few hours. Use it when something changed very recently. |
 | `fields` | names, comma-separated or a list (≤ 20) | Fix the result's field names when a program reads them by name. |
 | `urls` | up to 10 http(s) addresses | Read these pages instead of searching (a question is answered from them only; a list starts from them). Private-network addresses are refused. |
-| `type_check` | true (default) / false | For lists: keep only items of the requested kind. Turn off when the pages never say what their items are. |
+| `type_check` | false (default) / true | For lists: keep only items of the requested kind. Off by default because it drops correct rows on some lists. |
 | `allow_estimates` | true (default) / false | For lists with a date condition: count items whose date is a labelled estimate. `false` counts only stated dates. |
 
 Everything else (search engines, thresholds, batch sizes, models) goes in the `options` object and is rarely worth touching; `list_search_options` describes every option with its default and range. The ones occasionally useful: `search_engines` (`auto`, `ddg`, `parallel`) to pin one engine, and `llm_model` / `planner_model` / `extract_model` to try different models for writing, planning or list extraction.

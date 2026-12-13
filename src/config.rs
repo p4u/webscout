@@ -583,7 +583,8 @@ pub struct Tunables {
 
     /// Lists: check per record that the item is of the requested type (the
     /// `type_constraint`). A petition page put 245 signatories' names on a
-    /// list of professional colleges (2026-12-12, CRM baseline).
+    /// list of professional colleges (2026-12-12, CRM baseline). Off by default:
+    /// on q81/q102 it cost 88%/23% of complete rows and q62's discovery (2026-12-13).
     pub type_check: bool,
 
     /// Lists: rows that meet a time criterion by a labelled estimate count
@@ -744,7 +745,7 @@ impl Default for Tunables {
             select_confidence: 0.5,
             enrich_results_per_query: 5,
             research_plan: true,
-            type_check: true,
+            type_check: false,
             allow_estimates: true,
             criterion_focus: 2,
 
