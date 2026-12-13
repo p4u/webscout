@@ -45,7 +45,7 @@ docker run --rm -p 8080:8080 \
 | `WEBSCOUT_MCP_MAX_RUNNING` | no | MCP searches allowed at once (default 4) |
 | `PARALLEL_API_KEY` | recommended | enables the Parallel Search API lane; without it only DuckDuckGo searches, which currently serves bot checks |
 | `WEBSCOUT_PARALLEL_MODE` | no | Parallel search mode, `fast` by default (about $1 per 1k requests, ~0.7 s, handles Spanish); `turbo` is English/Japanese only; `basic`/`advanced` cost 5x |
-| `WEBSCOUT_ACADEMIC` | no | academic mode: `auto` (default: Jev decides per request), `on`, `off` (the rollback); a request's own `academic` option wins |
+| `WEBSCOUT_ACADEMIC` | no | academic mode: `auto` (default: Jev decides per request), `on`, `off` (the rollback); a request's own `on` or `off` wins; its `auto` keeps the server's choice |
 | `OPENALEX_API_KEY` | no | OpenAlex key: its own $1/day search budget instead of the $0.10/day the server's IP shares with everyone on it |
 | `PORT` | no | listening port (default 8080; platforms set it) |
 
@@ -1307,7 +1307,8 @@ ask admits none), confirms the date against today's date, and picks the query am
 code-built candidates. On an answer run the Parallel lane is restricted to the admitted
 domains plus a fixed core list (arXiv, PubMed, PMC, ACL Anthology, NeurIPS, NEJM, ACM,
 IEEE and 22 more), with `after_date` only when confirmed. If Parallel refuses the
-policy, the batch is re-sent with the core list, then without one. Under `auto`, a
+policy, the batch is re-sent with the core list, then without one; a policy refused
+again on the re-send is kept, since the query was the problem. Under `auto`, a
 first round that keeps nothing drops the policy and says so. DuckDuckGo has no source
 policy: without a Parallel key the run searches the open web and notes it. OpenAlex
 discovery runs beside the web search (not as a lane) and its works join the hits
@@ -1329,39 +1330,53 @@ published paper read on arXiv is a "preprint copy of a paper published in …".
 Retraction status is three-valued: retracted when OpenAlex or Crossref's
 `updated-by` says so, clear when one answered, unknown when neither did. When OpenAlex
 cannot answer, Crossref is still asked, for a PubMed/PMC url with the DOI NCBI gives
-(Crossref's public pool allows one request at a time, so its calls are serialised). A
-retracted source stays in the evidence, labelled, and a claim citing only retracted
-sources is marked `[unsupported]`; an answer citing a paper of unknown status is at most
-`partial`. Lookups by id are free; OpenAlex searches are billed ($0.001 each) and
-capped per run (4 per answer, 20 per list), with or without `OPENALEX_API_KEY` /
-`--openalex-key`. A 429 on a search stops searches for the run and a 429 on a lookup
-stops lookups; neither stops the other. The term check runs only when Jev reads the
+(Crossref's public pool allows one request at a time). Crossref is not asked when
+OpenAlex already reports the retraction. An ACL Anthology or nature.com url gives its
+DOI like a DOI url does. A retracted source stays in the evidence, labelled, and a
+claim citing only retracted sources is marked `[unsupported]`; an answer citing a paper
+of unknown status is at most `partial`. Lookups by id are free; OpenAlex searches are
+billed ($0.001 each) and capped per run (4 per answer, 20 per list, 30 per list with
+`OPENALEX_API_KEY` / `--openalex-key`). Pacing is process-wide, shared by every run of
+the server: OpenAlex at 80% of its limit (24/s with a key, 8/s without), Crossref and
+NCBI one request at a time, arXiv's API one every 3 s. A 429 pauses that service for
+every run and is retried up to three times (waits capped at 10 s); then the call kind
+stops for the run: searches and lookups separately, Crossref and NCBI each. Crossref
+and NCBI also stop after three failed calls in a row, and each of their calls gives up
+after 15 s, its wait in the queue included; once Crossref stops, retraction status comes
+from OpenAlex alone and the report says so. The term check runs only when Jev reads the
 request as asking whether a term or concept is known (`term_question`, >= 0.7), not
 when it merely quotes a paper's title.
 
 **Paper lists.** When Jev says each requested item is a publication, the fields become
 `title, authors, year, venue, link, citations, preprint` plus anything else asked, and
-those seven come from OpenAlex, never from web enrichment. OpenAlex works become
-candidate records only after Jev reads each as on the requested topic (one noul per
-work on its title and abstract; off topic is left out and counted, a failed ask leaves
-the row "topic unverified"), with the mission's constraints checked per work in the
-same request (the year bound on the resolved year, today's date in the state); page
-records are resolved by link or exact title, and half the run's OpenAlex searches at
-most go to title lookups, the rest to OpenAlex paging; two records of one work merge.
-Retracted papers are left out unless the request asks for them; unresolved rows say
-"not found in OpenAlex" and never count. Complete rows
-come first, then by citations.
+those seven come from OpenAlex, never from web enrichment. Lists are built from
+bibliographic records only; no page text is extracted. Candidates are OpenAlex search
+pages (each candidate query by relevance and by citations, 25 works a page), the papers
+the planner names (looked up by title, year and first author), web hits of the first
+round that carry a paper id or sit on a scholarly host (a free lookup by id, or an
+exact-title search; at most half the run's searches go to titles), and the published
+versions of working papers near the top. Non-publications, works outside the requested
+dates and works OpenAlex flags as retracted leave in code; the rest are screened, then
+Jev reads each as on the requested topic (one noul per work on its title and abstract;
+off topic is left out and counted, a failed ask leaves the row "topic unverified") with
+the mission's constraints checked per work in the same request (today's date in the
+state). Crossref is asked only for the works that pass, and retracted papers are left
+out unless the request asks for them. Two versions of one work keep one row; other
+requested fields ("main finding") come from the screened abstract. A list without a
+count stops at 25; every list, asked or implied, shows complete rows first (then by
+citations) and is cut to its count, with a note when more works were found.
 
 **Concept questions.** A quoted phrase in the request is measured: how many OpenAlex
-works contain it, and how many pages read. The count is one screened evidence passage;
-zero is a resolved negative, and the writer may not define a term nobody uses. When the
+works contain it, and how many pages read. The count is one evidence passage built in
+code, never screened as a whole: only the matching works' titles are; zero is a
+resolved negative, and the writer may not define a term nobody uses. When the
 screen reads the count as no help (the quoted phrase is a paper title), nothing is said
 about it; only a check that could not run caps the answer at `partial`.
 
 **Output.** `papers` (per source url) in the JSON report; `paper` and `origin` on each
 source in the API result and MCP `full`; markdown and terminal source lines end in
-"· year · venue · label". Stats: `academic`, `papers_resolved`, `papers_unresolved`,
-`papers_mismatched`, `retracted_excluded`, `off_topic_papers`, `retraction_unchecked`,
+"· year · venue · label". Stats: `academic`, `papers_resolved`, `retracted_excluded`,
+`off_topic_papers`, `retraction_unchecked`,
 `abstract_only_sources`, `openalex_searches`, `openalex_usd`, `openalex_throttled`.
 
 ## Follow-up questions
